@@ -25,7 +25,8 @@ use crate::core::world_instance::WorldInstanceHub;
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::error::ServerError;
 use crate::domain::interfaces::{
-    IAssetObjectStore, ICoordinationSubstrate, ICredentialVault, IGameLedger, IJobQueue, IStreamHub,
+    IAssetObjectStore, ICoordinationSubstrate, ICredentialVault, IGameLedger, IIapReceiptVerifier,
+    IJobQueue, IStreamHub,
 };
 use crate::domain::types::{
     guild_level_from_honor_exp, hero_id_to_knc_class, validate_character_nickname,
@@ -46,6 +47,7 @@ pub struct HeavensGameFabric {
     coordination: Arc<dyn ICoordinationSubstrate>,
     stream_hub: Arc<dyn IStreamHub>,
     job_queue: Arc<dyn IJobQueue>,
+    iap_verifier: Arc<dyn IIapReceiptVerifier>,
     telemetry: Arc<SecurityTelemetryHub>,
     matchmaking: Arc<MatchmakingCoordinator>,
     udp_relay: Arc<UdpRelayCoordinator>,
@@ -74,6 +76,7 @@ impl HeavensGameFabric {
         coordination: Arc<dyn ICoordinationSubstrate>,
         stream_hub: Arc<dyn IStreamHub>,
         job_queue: Arc<dyn IJobQueue>,
+        iap_verifier: Arc<dyn IIapReceiptVerifier>,
         admin_key: String,
         public_asset_base_url: String,
     ) -> Self {
@@ -89,6 +92,7 @@ impl HeavensGameFabric {
             coordination,
             stream_hub,
             job_queue,
+            iap_verifier,
             telemetry: Arc::new(SecurityTelemetryHub::new()),
             matchmaking: Arc::new(MatchmakingCoordinator::new()),
             udp_relay: Arc::new(UdpRelayCoordinator::new()),
@@ -126,6 +130,9 @@ impl HeavensGameFabric {
     }
     pub fn job_queue(&self) -> &Arc<dyn IJobQueue> {
         &self.job_queue
+    }
+    pub fn iap_verifier(&self) -> &Arc<dyn IIapReceiptVerifier> {
+        &self.iap_verifier
     }
     pub fn workload(&self) -> &Arc<WorkloadIsolationEngine> {
         &self.workload
@@ -517,6 +524,62 @@ impl HeavensGameFabric {
             ),
         );
         let _ = self.ledger.record_audit(ev);
+        Ok((updated, termination))
+    }
+
+    /// Apple Guideline 5.1.1(v) & Google Play compliant self-service Account Deletion:
+    /// requires exact username confirmation, immediately revokes all HTTP/WS/KNC/UDP/Town sessions,
+    /// tombstones the account (`Banned` / `user_requested_account_deletion`), and enqueues durable purge outbox.
+    pub fn delete_account_self(
+        &self,
+        principal: &Principal,
+        confirm_username: &str,
+        reason: Option<&str>,
+    ) -> Result<(AccountRecord, SessionTerminationReport), ServerError> {
+        let _work = self.lifecycle_gate.try_enter_work()?;
+        if !confirm_username
+            .trim()
+            .eq_ignore_ascii_case(&principal.username)
+        {
+            return Err(ServerError::Validation(
+                "Confirmation username does not match your signed-in account.".to_string(),
+            ));
+        }
+        let deletion_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("user_requested_account_deletion: {s}"))
+            .unwrap_or_else(|| "user_requested_account_deletion".to_string());
+        let updated = self.ledger.set_account_containment(
+            &principal.account_id,
+            AccountStatus::Banned,
+            Some(deletion_reason.clone()),
+            true,
+        )?;
+        let _ = self
+            .ledger
+            .revoke_all_sessions_for_account(&principal.account_id);
+        let termination =
+            self.evict_account_runtime_contexts(&principal.account_id, "account_deleted_by_user");
+        let ev = self.telemetry.record(
+            "auth.account_deleted",
+            "warn",
+            &principal.username,
+            &format!(
+                "account_id={} reason={deletion_reason}",
+                principal.account_id
+            ),
+        );
+        let _ = self.ledger.record_audit(ev);
+        let _ = self.ledger.enqueue_outbox(
+            "account.deleted",
+            json!({
+                "account_id": principal.account_id,
+                "username": principal.username,
+                "reason": deletion_reason,
+                "deleted_at": Utc::now().to_rfc3339(),
+            }),
+        );
         Ok((updated, termination))
     }
 

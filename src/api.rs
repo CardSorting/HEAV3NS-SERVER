@@ -8,8 +8,8 @@ use axum::Router;
 use crate::core::HeavensGameFabric;
 use crate::ui::middleware::security_and_cors_middleware;
 use crate::ui::{
-    routes_admin, routes_assets, routes_auth, routes_health, routes_matchmaking, routes_profile,
-    routes_social, routes_tunnels, routes_world,
+    routes_admin, routes_assets, routes_auth, routes_health, routes_iap, routes_matchmaking,
+    routes_profile, routes_social, routes_tunnels, routes_world,
 };
 
 pub fn build_router(fabric: HeavensGameFabric) -> Router {
@@ -29,6 +29,7 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             post(routes_auth::revoke_all_sessions),
         )
         .route("/v1/auth/me", get(routes_auth::me))
+        .route("/v1/auth/account", delete(routes_auth::delete_account))
         // Cloud profile, 16-slot Lv.65 roster, inventory, cash shop, economy, companions, skills, poses
         .route(
             "/v1/profile/state",
@@ -48,6 +49,27 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             post(routes_profile::cashshop_purchase),
         )
         .route("/v1/economy/wish", post(routes_profile::economy_wish))
+        .route(
+            "/v1/economy/convert-kc",
+            post(routes_iap::convert_kching_to_astrals),
+        )
+        // Mobile In-App Purchases (Apple StoreKit 2 + Google Play Billing v7 + Webhooks)
+        .route("/v1/iap/catalog", get(routes_iap::get_iap_catalog))
+        .route("/v1/iap/apple/verify", post(routes_iap::verify_apple_iap))
+        .route("/v1/iap/google/verify", post(routes_iap::verify_google_iap))
+        .route(
+            "/v1/iap/sandbox/verify",
+            post(routes_iap::verify_sandbox_iap),
+        )
+        .route("/v1/iap/restore", post(routes_iap::restore_purchases))
+        .route(
+            "/v1/webhooks/apple/notifications",
+            post(routes_iap::apple_server_notifications_webhook),
+        )
+        .route(
+            "/v1/webhooks/google/rtdn",
+            post(routes_iap::google_rtdn_webhook),
+        )
         // Social: Guilds, Sparring/RP rooms, Presence, Chat, SSE stream
         .route(
             "/v1/guilds",

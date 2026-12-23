@@ -19,8 +19,12 @@ use crate::core::workload_isolation::{
 };
 use crate::domain::economics::GameCostCenterKind;
 use crate::domain::error::ServerError;
+use crate::domain::iap::{
+    compute_blessing_extension, compute_iap_grant, find_iap_sku, IapPlatform, IapPurchaseState,
+    VerifiedStoreReceipt, MAX_KC_CONVERT_PER_TX,
+};
 use crate::domain::settlement::{DurableTxOutcome, FinalityAuditReport, SettlementStatus};
-use crate::domain::types::Principal;
+use crate::domain::types::{AccountStatus, Principal};
 use crate::domain::workload::WorkloadLane;
 use crate::plumbing::crypto::sha256_hex;
 
@@ -663,6 +667,465 @@ impl SettlementFinalityEngine {
             .await;
 
         Self::outcome_to_resolution(outcome, coalesced)
+    }
+
+    /// Server-authoritative Apple StoreKit 2 / Google Play Billing v7 / Sandbox IAP grant settlement.
+    /// Keyed strictly by `iap:{platform}:{store_tx_id}` inside durable WAL `DurableTxOutcome` so
+    /// app crashes before `transaction.finish()` / retry storms can NEVER double-credit!
+    pub async fn settle_iap_grant(
+        &self,
+        fabric: &HeavensGameFabric,
+        principal: &Principal,
+        receipt: VerifiedStoreReceipt,
+    ) -> Result<SettlementResolution, ServerError> {
+        if receipt.purchase_state == IapPurchaseState::Pending {
+            let body = json!({
+                "ok": true,
+                "pending": true,
+                "finish_allowed": false,
+                "platform": receipt.platform,
+                "store_tx_id": receipt.store_tx_id,
+                "product_id": receipt.product_id,
+                "message": "Store payment is pending settlement; currency will arrive automatically upon confirmation.",
+            });
+            return Ok(SettlementResolution {
+                status_code: 202,
+                body,
+                work_status: "pending_store_settlement",
+                receipt_hash: sha256_hex(receipt.store_tx_id.as_bytes()),
+                deduplicated: false,
+            });
+        }
+        let sku = find_iap_sku(&receipt.product_id).ok_or_else(|| {
+            ServerError::Validation(format!("Unknown IAP product_id '{}'.", receipt.product_id))
+        })?;
+        let tx_id = format!("iap:{}:{}", receipt.platform.as_str(), receipt.store_tx_id);
+        let payload_sha256 = sha256_hex(
+            format!(
+                "iap_grant|{}|{}|{}|{}",
+                principal.account_id,
+                receipt.platform.as_str(),
+                receipt.store_tx_id,
+                receipt.product_id
+            )
+            .as_bytes(),
+        );
+
+        if let Some(replayed) = self.check_durable_replay(fabric, &tx_id, &payload_sha256)? {
+            return Ok(replayed);
+        }
+
+        let (outcome, coalesced) = fabric
+            .workload()
+            .coordinator()
+            .run_single_flight(WorkloadLane::EconomyCashShop, &tx_id, || async {
+                match self.check_durable_replay(fabric, &tx_id, &payload_sha256) {
+                    Ok(Some(res)) => {
+                        return SingleFlightOutcome::Success {
+                            status_code: res.status_code,
+                            body: res.body,
+                            receipt_hash: res.receipt_hash,
+                        };
+                    }
+                    Err(e) => return Self::error_to_outcome(&e),
+                    Ok(None) => {}
+                }
+
+                let work_guard = match fabric.lifecycle_gate().try_enter_work() {
+                    Ok(g) => g,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                let _acc_lock = fabric.lock_account(&principal.account_id);
+                let mut profile = match fabric.ledger().get_or_init_profile(&principal.account_id) {
+                    Ok(p) => p,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                if !profile.cashshop_json.is_object() {
+                    profile.cashshop_json = json!({});
+                }
+                let cs_obj = profile.cashshop_json.as_object_mut().expect("cs object");
+                let claimed_list: Vec<String> = cs_obj
+                    .get("first_bonus_claimed_skus")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let already_claimed = claimed_list.iter().any(|s| s == sku.product_id);
+                let (paid_kc, bonus_kc, blessing_days, consumed_first) =
+                    compute_iap_grant(sku, already_claimed);
+
+                let now_ms = Utc::now().timestamp_millis();
+                let cur_blessing = cs_obj.get("blessing_expires_at_ms").and_then(Value::as_i64);
+                let next_blessing = if blessing_days > 0 {
+                    match compute_blessing_extension(cur_blessing, now_ms, blessing_days) {
+                        Ok(exp) => Some(exp),
+                        Err(msg) => {
+                            return SingleFlightOutcome::Error {
+                                status_code: 400,
+                                code: "validation_error".to_string(),
+                                message: msg,
+                            };
+                        }
+                    }
+                } else {
+                    cur_blessing
+                };
+
+                let total_granted = paid_kc + bonus_kc;
+                profile.kching_balance = profile.kching_balance.saturating_add(total_granted);
+                let prev_paid = cs_obj
+                    .get("paid_kching")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let prev_bonus = cs_obj
+                    .get("bonus_kching")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let next_paid = prev_paid.saturating_add(paid_kc);
+                let next_bonus = prev_bonus.saturating_add(bonus_kc);
+                cs_obj.insert("walletKc".to_string(), json!(profile.kching_balance));
+                cs_obj.insert("paid_kching".to_string(), json!(next_paid));
+                cs_obj.insert("bonus_kching".to_string(), json!(next_bonus));
+                if let Some(exp) = next_blessing {
+                    cs_obj.insert("blessing_expires_at_ms".to_string(), json!(exp));
+                }
+                if consumed_first {
+                    let mut updated_claimed = claimed_list;
+                    updated_claimed.push(sku.product_id.to_string());
+                    cs_obj.insert(
+                        "first_bonus_claimed_skus".to_string(),
+                        json!(updated_claimed),
+                    );
+                }
+
+                let now = Utc::now().to_rfc3339();
+                let next_rev = profile.revision.saturating_add(1);
+                let receipt_hash = sha256_hex(
+                    format!(
+                        "iap|{tx_id}|{}|{payload_sha256}|{next_rev}",
+                        principal.account_id
+                    )
+                    .as_bytes(),
+                );
+                let response_body = json!({
+                    "ok": true,
+                    "finish_allowed": true,
+                    "deduplicated": false,
+                    "tx_id": tx_id,
+                    "receipt_hash": receipt_hash,
+                    "platform": receipt.platform,
+                    "environment": receipt.environment,
+                    "product_id": sku.product_id,
+                    "store_tx_id": receipt.store_tx_id,
+                    "paid_kching_granted": paid_kc,
+                    "bonus_kching_granted": bonus_kc,
+                    "total_kching_granted": total_granted,
+                    "first_time_bonus_applied": consumed_first,
+                    "kching_balance": profile.kching_balance,
+                    "paid_kching": next_paid,
+                    "bonus_kching": next_bonus,
+                    "blessing_expires_at_ms": next_blessing,
+                    "revision": next_rev,
+                });
+
+                let durable_outcome = DurableTxOutcome {
+                    tx_id: tx_id.clone(),
+                    account_id: principal.account_id.clone(),
+                    scope: "iap_grant".to_string(),
+                    payload_sha256: payload_sha256.clone(),
+                    status: SettlementStatus::Finalized,
+                    status_code: 200,
+                    response_body: response_body.clone(),
+                    wal_seq: 0,
+                    receipt_hash: receipt_hash.clone(),
+                    created_at: now.clone(),
+                    finalized_at: now,
+                };
+
+                let commit_res = fabric
+                    .ledger()
+                    .commit_profile_with_tx_outcome(profile, durable_outcome);
+                drop(work_guard);
+
+                match commit_res {
+                    Ok((_saved_profile, saved_outcome)) => {
+                        let _ = fabric.ledger().enqueue_outbox(
+                            "iap.settled",
+                            json!({
+                                "tx_id": saved_outcome.tx_id,
+                                "account_id": principal.account_id,
+                                "platform": receipt.platform,
+                                "product_id": sku.product_id,
+                                "total_kching_granted": total_granted,
+                            }),
+                        );
+                        self.settled_transactions_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        SingleFlightOutcome::Success {
+                            status_code: 200,
+                            body: saved_outcome.response_body,
+                            receipt_hash: saved_outcome.receipt_hash,
+                        }
+                    }
+                    Err(e) => Self::error_to_outcome(&e),
+                }
+            })
+            .await;
+
+        Self::outcome_to_resolution(outcome, coalesced)
+    }
+
+    /// Atomic 1:1 `K-Ching -> Astrals` conversion (`POST /v1/economy/convert-kc`) with durable WAL
+    /// finality and `AsyncSingleFlight` coalescing so Cash Shop currency cleanly feeds Astral Wishes.
+    pub async fn settle_kc_to_astrals_conversion(
+        &self,
+        fabric: &HeavensGameFabric,
+        principal: &Principal,
+        amount_kc: i64,
+        idempotency_key: Option<&str>,
+    ) -> Result<SettlementResolution, ServerError> {
+        if !(1..=MAX_KC_CONVERT_PER_TX).contains(&amount_kc) {
+            return Err(ServerError::Validation(format!(
+                "amount_kc must be between 1 and {MAX_KC_CONVERT_PER_TX}."
+            )));
+        }
+        let payload_sha256 =
+            sha256_hex(format!("convert_kc|{}|{}", principal.account_id, amount_kc).as_bytes());
+        let tx_id = Self::resolve_tx_id("convert_kc", &principal.account_id, idempotency_key);
+
+        if let Some(replayed) = self.check_durable_replay(fabric, &tx_id, &payload_sha256)? {
+            return Ok(replayed);
+        }
+
+        let (outcome, coalesced) = fabric
+            .workload()
+            .coordinator()
+            .run_single_flight(WorkloadLane::EconomyCashShop, &tx_id, || async {
+                match self.check_durable_replay(fabric, &tx_id, &payload_sha256) {
+                    Ok(Some(res)) => {
+                        return SingleFlightOutcome::Success {
+                            status_code: res.status_code,
+                            body: res.body,
+                            receipt_hash: res.receipt_hash,
+                        };
+                    }
+                    Err(e) => return Self::error_to_outcome(&e),
+                    Ok(None) => {}
+                }
+
+                let work_guard = match fabric.lifecycle_gate().try_enter_work() {
+                    Ok(g) => g,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+                let econ_permit = match fabric
+                    .economics()
+                    .try_acquire_permit_fair(
+                        GameCostCenterKind::CashShopSettlement,
+                        &principal.account_id,
+                        1_500,
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                let _acc_lock = fabric.lock_account(&principal.account_id);
+                let mut profile = match fabric.ledger().get_or_init_profile(&principal.account_id) {
+                    Ok(p) => p,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                if profile.kching_balance < amount_kc {
+                    return SingleFlightOutcome::Error {
+                        status_code: 400,
+                        code: "validation_error".to_string(),
+                        message: "Insufficient K-Ching balance for Astrals conversion.".to_string(),
+                    };
+                }
+
+                profile.kching_balance -= amount_kc;
+                if !profile.cashshop_json.is_object() {
+                    profile.cashshop_json = json!({});
+                }
+                if let Some(cs_obj) = profile.cashshop_json.as_object_mut() {
+                    cs_obj.insert("walletKc".to_string(), json!(profile.kching_balance));
+                    let paid = cs_obj
+                        .get("paid_kching")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let bonus = cs_obj
+                        .get("bonus_kching")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let spent_paid = paid.min(amount_kc);
+                    let rem = amount_kc - spent_paid;
+                    let spent_bonus = bonus.min(rem);
+                    cs_obj.insert("paid_kching".to_string(), json!(paid - spent_paid));
+                    cs_obj.insert("bonus_kching".to_string(), json!(bonus - spent_bonus));
+                }
+
+                if !profile.economy_json.is_object() {
+                    profile.economy_json = json!({ "wallet": { "astrals": 0 } });
+                }
+                let wallet_obj = profile
+                    .economy_json
+                    .as_object_mut()
+                    .expect("econ obj")
+                    .entry("wallet".to_string())
+                    .or_insert_with(|| json!({ "astrals": 0 }))
+                    .as_object_mut()
+                    .expect("wallet obj");
+                let prev_astrals = wallet_obj
+                    .get("astrals")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let next_astrals = prev_astrals.saturating_add(amount_kc);
+                wallet_obj.insert("astrals".to_string(), json!(next_astrals));
+
+                let now = Utc::now().to_rfc3339();
+                let next_rev = profile.revision.saturating_add(1);
+                let receipt_hash = sha256_hex(
+                    format!(
+                        "convert_kc|{tx_id}|{}|{payload_sha256}|{next_rev}",
+                        principal.account_id
+                    )
+                    .as_bytes(),
+                );
+                let response_body = json!({
+                    "ok": true,
+                    "tx_id": tx_id,
+                    "receipt_hash": receipt_hash,
+                    "deduplicated": false,
+                    "converted_kc": amount_kc,
+                    "granted_astrals": amount_kc,
+                    "kching_balance": profile.kching_balance,
+                    "astrals": next_astrals,
+                    "revision": next_rev,
+                });
+
+                let durable_outcome = DurableTxOutcome {
+                    tx_id: tx_id.clone(),
+                    account_id: principal.account_id.clone(),
+                    scope: "convert_kc".to_string(),
+                    payload_sha256: payload_sha256.clone(),
+                    status: SettlementStatus::Finalized,
+                    status_code: 200,
+                    response_body: response_body.clone(),
+                    wal_seq: 0,
+                    receipt_hash: receipt_hash.clone(),
+                    created_at: now.clone(),
+                    finalized_at: now,
+                };
+
+                let commit_res = fabric
+                    .ledger()
+                    .commit_profile_with_tx_outcome(profile, durable_outcome);
+                drop(econ_permit);
+                drop(work_guard);
+
+                match commit_res {
+                    Ok((_saved_profile, saved_outcome)) => {
+                        self.settled_transactions_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        SingleFlightOutcome::Success {
+                            status_code: 200,
+                            body: saved_outcome.response_body,
+                            receipt_hash: saved_outcome.receipt_hash,
+                        }
+                    }
+                    Err(e) => Self::error_to_outcome(&e),
+                }
+            })
+            .await;
+
+        Self::outcome_to_resolution(outcome, coalesced)
+    }
+
+    /// Idempotent Apple/Google refund & chargeback clawback triggered by Server Notifications V2 / RTDN.
+    /// Deducts the refunded K-Ching; if balance falls negative, freezes the account (`AccountStatus::Frozen`)
+    /// and evicts active live sessions (`CloseFrame 4001`) until reconciled.
+    pub async fn settle_iap_refund_clawback(
+        &self,
+        fabric: &HeavensGameFabric,
+        platform: IapPlatform,
+        store_tx_id: &str,
+        reason: &str,
+    ) -> Result<Value, ServerError> {
+        let orig_tx_id = format!("iap:{}:{}", platform.as_str(), store_tx_id);
+        let refund_tx_id = format!("iap_refund:{}:{}", platform.as_str(), store_tx_id);
+        if let Some(existing) = fabric.ledger().find_tx_outcome(&refund_tx_id) {
+            return Ok(existing.response_body);
+        }
+        let Some(orig) = fabric.ledger().find_tx_outcome(&orig_tx_id) else {
+            return Ok(json!({
+                "ok": true,
+                "clawed_back": false,
+                "reason": "original_tx_not_found",
+                "store_tx_id": store_tx_id,
+            }));
+        };
+        let granted_kc = orig
+            .response_body
+            .get("total_kching_granted")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let account_id = orig.account_id.clone();
+
+        let _acc_lock = fabric.lock_account(&account_id);
+        let mut profile = fabric.ledger().get_or_init_profile(&account_id)?;
+        profile.kching_balance -= granted_kc;
+        if let Some(cs_obj) = profile.cashshop_json.as_object_mut() {
+            cs_obj.insert("walletKc".to_string(), json!(profile.kching_balance));
+        }
+        let frozen = profile.kching_balance < 0;
+        let now = Utc::now().to_rfc3339();
+        let payload_sha256 = sha256_hex(format!("refund|{orig_tx_id}|{granted_kc}").as_bytes());
+        let receipt_hash = sha256_hex(format!("refund_rcpt|{refund_tx_id}|{now}").as_bytes());
+        let response_body = json!({
+            "ok": true,
+            "clawed_back": true,
+            "refund_tx_id": refund_tx_id,
+            "original_tx_id": orig_tx_id,
+            "account_id": account_id,
+            "deducted_kc": granted_kc,
+            "kching_balance": profile.kching_balance,
+            "account_frozen": frozen,
+            "reason": reason,
+        });
+
+        let durable_outcome = DurableTxOutcome {
+            tx_id: refund_tx_id,
+            account_id: account_id.clone(),
+            scope: "iap_refund".to_string(),
+            payload_sha256,
+            status: SettlementStatus::Finalized,
+            status_code: 200,
+            response_body: response_body.clone(),
+            wal_seq: 0,
+            receipt_hash,
+            created_at: now.clone(),
+            finalized_at: now,
+        };
+        let _ = fabric
+            .ledger()
+            .commit_profile_with_tx_outcome(profile, durable_outcome)?;
+
+        if frozen {
+            let _ = fabric.contain_account(
+                &account_id,
+                AccountStatus::Frozen,
+                Some(format!("iap_refund_negative_balance:{reason}")),
+                "iap_webhook",
+            );
+        }
+        Ok(response_body)
     }
 
     /// Generates an end-to-end knowledge & finality reconciliation audit report.

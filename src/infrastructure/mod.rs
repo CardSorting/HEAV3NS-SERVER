@@ -6,6 +6,7 @@ pub mod broccoli_queue;
 pub mod cf_coordination;
 pub mod crypto_vault;
 pub mod d1_mirror;
+pub mod iap_verifier;
 pub mod ledger;
 pub mod storage;
 pub mod stream_hub;

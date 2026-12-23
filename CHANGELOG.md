@@ -3,6 +3,10 @@
 
 ## Unreleased
 
+- **Mobile Packaging, Dual-Store IAP Settlement & Store Compliance (`ADR-0008`):**
+  - Added canonical 7-SKU cross-platform catalog (`src/domain/iap.rs`), `IIapReceiptVerifier` domain interface, and fail-closed `StoreIapVerifier` (`src/infrastructure/iap_verifier.rs`) verifying Apple StoreKit 2 JWS, App Store Server Notifications V2, Google Play Billing Library v7 (`purchases.products.get` + `:consume` + `202` pending), and Google RTDN Pub/Sub webhooks, with `ServerRuntimeConfig.allow_sandbox_iap` defaulting to `false` in production.
+  - Added exactly-once WAL settlement `settle_iap_grant` (First-Time `2x` Bonus + 30d Astral Blessing stacking up to 180d), atomic 1:1 `POST /v1/economy/convert-kc` (`K-Ching -> Astrals`), idempotent refund clawback with negative-balance `AccountStatus::Frozen` + session eviction, and Apple Guideline `5.1.1(v)` self-service `DELETE /v1/auth/account` (`src/core/{fabric,settlement}.rs`, `src/ui/{routes_iap,routes_auth,middleware}.rs`).
+  - Added D1 migration `0005_iap_transactions_and_blessing.sql`, Capacitor native CORS origins (`capacitor://localhost`, `https://localhost`), and `SingleFlightDO` coalescing + body/rate guards on `/v1/iap/*` and `/v1/economy/convert-kc` in `cloudflare/src/{shared,worker}.ts`; verified end-to-end in `tests/mobile_iap_and_compliance_suite.rs`.
 - **Auth Lifecycle Hardening for Title Screen Auth Gates (`src/core/fabric.rs`, `src/ui/routes_auth.rs`):**
   - Added IP-scoped registration rate limiting (`10` registrations / `60s` per IP -> `429 RateLimited` with `Retry-After`) in `register_account_with_ip` and explicit `account_suspended`/`account_restricted` error classification tags on contained login responses for deterministic client security alert rendering.
 - **Zenith Pass 8 — Per-Room Lock Isolation, Zero-Rewind Resume, Realm Quotas, Protocol Watchdogs & Edge Hardening (`ADR-0007`):**

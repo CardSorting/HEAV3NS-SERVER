@@ -3,10 +3,14 @@
 //! Mirrors GALXAI's `src/domain/interfaces/` discipline (`ID1Ledger`, `IR2ObjectStore`, `ICredentialVault`,
 //! `IRateLimitCoordinator`, `IJobQueue`, and Cloudflare StreamHub / Coordination bridges).
 
+use std::future::Future;
+use std::pin::Pin;
+
 use serde_json::Value;
 
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::error::ServerError;
+use crate::domain::iap::{IapWebhookEvent, VerifiedStoreReceipt};
 use crate::domain::partition_lanes::{
     AssetCompressionStats, D1MirrorTelemetry, DrSnapshotVerification, MatchEventSegment,
     MatchResultManifest,
@@ -213,4 +217,45 @@ pub trait IJobQueue: Send + Sync {
     fn audit_and_heal(&self) -> QueueIntegrityReport;
     fn overview(&self) -> QueueOverview;
     fn flush(&self) -> Result<(), ServerError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct GooglePlayReceiptRequest {
+    pub package_name: String,
+    pub product_id: String,
+    pub purchase_token: String,
+    pub order_id: Option<String>,
+    pub obfuscated_account_id: Option<String>,
+}
+
+pub type BoxedReceiptFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<VerifiedStoreReceipt, ServerError>> + Send + 'a>>;
+
+/// Contractual Sovereignty boundary for Apple StoreKit 2 & Google Play Billing v7 verification.
+pub trait IIapReceiptVerifier: Send + Sync {
+    fn verify_apple_jws(
+        &self,
+        signed_transaction_info: &str,
+        expected_account_id: &str,
+    ) -> Result<VerifiedStoreReceipt, ServerError>;
+
+    fn verify_google_purchase<'a>(
+        &'a self,
+        req: GooglePlayReceiptRequest,
+        expected_account_id: &'a str,
+    ) -> BoxedReceiptFuture<'a>;
+
+    fn verify_sandbox(
+        &self,
+        product_id: &str,
+        client_tx_id: Option<&str>,
+        account_id: &str,
+    ) -> Result<VerifiedStoreReceipt, ServerError>;
+
+    fn parse_apple_notification(
+        &self,
+        signed_payload: &str,
+    ) -> Result<IapWebhookEvent, ServerError>;
+
+    fn parse_google_rtdn(&self, body: &Value) -> Result<IapWebhookEvent, ServerError>;
 }

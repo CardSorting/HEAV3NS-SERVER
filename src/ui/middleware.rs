@@ -26,6 +26,9 @@ fn resolve_allowed_origin(origin: &str) -> Option<String> {
     let is_local = std::env::var("HEAV3NS_LOCAL")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
         .unwrap_or(true);
+    if trimmed == "capacitor://localhost" || trimmed == "https://localhost" {
+        return Some(trimmed.to_string());
+    }
     if is_local
         && (trimmed.starts_with("http://127.0.0.1:")
             || trimmed.starts_with("http://localhost:")

@@ -4,6 +4,7 @@
 
 pub mod economics;
 pub mod error;
+pub mod iap;
 pub mod interfaces;
 pub mod partition_lanes;
 pub mod queue;
@@ -14,6 +15,7 @@ pub mod world_sync;
 
 pub use economics::*;
 pub use error::ServerError;
+pub use iap::*;
 pub use partition_lanes::*;
 pub use queue::*;
 pub use settlement::*;

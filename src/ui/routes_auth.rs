@@ -20,6 +20,12 @@ pub struct CredentialsPayload {
     pub password: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeleteAccountPayload {
+    pub confirm_username: String,
+    pub reason: Option<String>,
+}
+
 /// Idempotent registration endpoint matching `HEAV3NS-CLIENT` `ProductionWsTransport` & `live-server-proof.mjs`.
 pub async fn legacy_register(
     State(fabric): State<HeavensGameFabric>,
@@ -149,4 +155,26 @@ pub async fn me(State(fabric): State<HeavensGameFabric>, headers: HeaderMap) -> 
         "profile": profile,
         "guild": guild,
     }))
+}
+
+/// Apple Guideline 5.1.1(v) & Google Play compliant self-service Account Deletion (`DELETE /v1/auth/account`).
+pub async fn delete_account(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteAccountPayload>,
+) -> Response {
+    let principal = match require_principal(&fabric, &headers) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    match fabric.delete_account_self(&principal, &req.confirm_username, req.reason.as_deref()) {
+        Ok((acc, termination)) => json_ok(json!({
+            "ok": true,
+            "deleted": true,
+            "account_id": acc.account_id,
+            "username": acc.username,
+            "termination": termination,
+        })),
+        Err(e) => error_response(e),
+    }
 }

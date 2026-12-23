@@ -8,6 +8,7 @@ pub mod routes_admin;
 pub mod routes_assets;
 pub mod routes_auth;
 pub mod routes_health;
+pub mod routes_iap;
 pub mod routes_matchmaking;
 pub mod routes_profile;
 pub mod routes_social;

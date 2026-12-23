@@ -102,6 +102,10 @@ fn parse_serve_config(args: &[String]) -> Result<CliServeConfig, String> {
         cf_stream_hub_url: std::env::var("HEAV3NS_CF_STREAM_HUB_URL")
             .ok()
             .filter(|s| !s.trim().is_empty()),
+        allow_sandbox_iap: local
+            || std::env::var("HEAV3NS_IAP_ALLOW_SANDBOX")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                .unwrap_or(false),
     };
 
     Ok(CliServeConfig {

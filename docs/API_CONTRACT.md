@@ -9,11 +9,13 @@
 | `/v1/bootstrap` | `GET` | Public | Client online capability discovery, asset CDN base URL, ADR-0009 flags |
 | `/v1/login/register` | `POST` | Public | Idempotent legacy/WASM registration (`201` created / `409` exists) |
 | `/v1/auth/register`, `/v1/auth/login` | `POST` | Public | Account creation & Argon2id login returning Bearer token + hydrated profile |
-| `/v1/auth/logout`, `/v1/auth/revoke-all`, `/v1/auth/me` | `POST`/`GET` | Bearer | Session revocation, cross-transport tunnel eviction (`revoke-all`), & authenticated profile/guild hydration |
+| `/v1/auth/logout`, `/v1/auth/revoke-all`, `/v1/auth/me`, `/v1/auth/account` | `POST`/`GET`/`DELETE` | Bearer | Session revocation, cross-transport tunnel eviction (`revoke-all`), authenticated profile hydration, & Apple 5.1.1(v) self-service account deletion (`DELETE /v1/auth/account`) |
 | `/v1/profile/state` | `GET`/`PUT` | Bearer | Full & partial cloud sync with optional `expected_revision` optimistic CAS (`409` returns authoritative snapshot) |
 | `/v1/roster/characters` | `GET`/`POST` | Bearer | 16-slot Lv.65 character roster list & creation with KOG nickname validation |
 | `/v1/roster/characters/:unit_uid`, `/v1/roster/select` | `DELETE`/`PUT` | Bearer | Character deletion & active unit selection |
-| `/v1/cashshop/purchase`, `/v1/economy/wish` | `POST` | Bearer | Server-authoritative K-Ching & Gacha Wish settlement (`AsyncSingleFlight` coalesced + durable WAL `DurableTxOutcome`) |
+| `/v1/cashshop/purchase`, `/v1/economy/wish`, `/v1/economy/convert-kc` | `POST` | Bearer | Server-authoritative K-Ching purchase, Gacha Wish, and 1:1 `K-Ching -> Astrals` settlement (`AsyncSingleFlight` coalesced + durable WAL `DurableTxOutcome`) |
+| `/v1/iap/catalog`, `/v1/iap/{apple,google,sandbox}/verify`, `/v1/iap/restore` | `GET`/`POST` | Bearer | Dual-store IAP catalog, StoreKit 2 JWS & Google Play Billing v7 verification (`finish_allowed`), and Apple 3.1.1 Restore Purchases (`ADR-0008`) |
+| `/v1/webhooks/apple/notifications`, `/v1/webhooks/google/rtdn` | `POST` | Store Webhook | App Store Server Notifications V2 & Google Play RTDN refund/revoke clawback & negative-balance freeze (`ADR-0008`) |
 | `/v1/guilds`, `/v1/guilds/:id/{join,leave}` | `GET`/`POST` | Public/Bearer | Guild board directory, founding, joining, and leaving |
 | `/v1/sparring/rooms`, `/v1/sparring/rooms/:id/{join,chronicle}` | `GET`/`POST` | Public/Bearer | Live Sparring & Roleplay Room directory, 8-slot join, and RP chronicle entries |
 | `/v1/presence`, `/v1/presence/heartbeat`, `/v1/chat/send` | `GET`/`POST` | Public/Bearer | Village presence discovery, position heartbeat, and live chat broadcast |

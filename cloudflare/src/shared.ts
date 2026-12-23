@@ -57,6 +57,9 @@ export function resolveAllowedCorsOrigin(origin: string | null, env: Env): strin
   if (!origin) return null;
   const trimmed = origin.trim();
   if (!trimmed) return null;
+  if (trimmed === "capacitor://localhost" || trimmed === "https://localhost") {
+    return trimmed;
+  }
   if (
     env.LOCAL_CONTAINER_URL &&
     (trimmed.startsWith("http://127.0.0.1:") || trimmed.startsWith("http://localhost:"))

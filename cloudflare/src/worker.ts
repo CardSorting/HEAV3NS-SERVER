@@ -463,6 +463,7 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     (request.method === "POST" || request.method === "PUT") &&
     (url.pathname.startsWith("/v1/cashshop/") ||
       url.pathname.startsWith("/v1/economy/") ||
+      url.pathname.startsWith("/v1/iap/") ||
       url.pathname.startsWith("/v1/profile/") ||
       url.pathname.startsWith("/v1/auth/"))
   ) {
@@ -472,19 +473,26 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     }
   }
 
-  // Edge rate limiting on auth, settlement & WebSocket world-instance upgrade storms
+  // Edge rate limiting on auth, settlement, IAP verify & WebSocket world-instance upgrade storms
   if (
     url.pathname === "/v1/auth/login" ||
     url.pathname === "/v1/auth/register" ||
     url.pathname === "/v1/cashshop/purchase" ||
     url.pathname === "/v1/economy/wish" ||
+    url.pathname === "/v1/economy/convert-kc" ||
+    url.pathname.startsWith("/v1/iap/") ||
     url.pathname.startsWith("/v1/world/ws/")
   ) {
     const ip = request.headers.get("cf-connecting-ip") ?? "127.0.0.1";
     const isWorldUpgrade = url.pathname.startsWith("/v1/world/ws/");
     const bucketPath = isWorldUpgrade ? "/v1/world/ws" : url.pathname;
     const limit =
-      url.pathname === "/v1/cashshop/purchase" || url.pathname === "/v1/economy/wish" ? 25 : 30;
+      url.pathname === "/v1/cashshop/purchase" ||
+      url.pathname === "/v1/economy/wish" ||
+      url.pathname === "/v1/economy/convert-kc" ||
+      url.pathname.startsWith("/v1/iap/")
+        ? 25
+        : 30;
     const rl = await checkEdgeRateLimit(env, `edge:${bucketPath}:${ip}`, limit, 60_000);
     if (!rl.allowed) {
       return new Response(
@@ -552,7 +560,11 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
   const idemKey = request.headers.get("idempotency-key")?.trim() ?? "";
   const isIdempotentSettlement =
     request.method === "POST" &&
-    (url.pathname === "/v1/cashshop/purchase" || url.pathname === "/v1/economy/wish") &&
+    (url.pathname === "/v1/cashshop/purchase" ||
+      url.pathname === "/v1/economy/wish" ||
+      url.pathname === "/v1/economy/convert-kc" ||
+      url.pathname === "/v1/iap/apple/verify" ||
+      url.pathname === "/v1/iap/google/verify") &&
     idemKey.length > 0;
   const canRetryEviction =
     request.method === "GET" || request.method === "HEAD" || isIdempotentSettlement;
