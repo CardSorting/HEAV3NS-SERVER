@@ -243,11 +243,23 @@ pub struct VillagePresenceEntry {
 pub struct ChatMessageRecord {
     pub id: String,
     pub channel: String,
+    #[serde(default = "default_chat_realm")]
+    pub realm_id: String,
     pub world_slug: String,
+    #[serde(default)]
+    pub sender_account_id: Option<String>,
     pub sender_uid: i64,
     pub sender_nick: String,
+    #[serde(default)]
+    pub recipient_account_id: Option<String>,
+    #[serde(default)]
+    pub recipient_nick: Option<String>,
     pub message: String,
     pub created_at: String,
+}
+
+fn default_chat_realm() -> String {
+    "elrios-main".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

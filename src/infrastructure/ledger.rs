@@ -26,8 +26,8 @@ use crate::domain::interfaces::IGameLedger;
 use crate::domain::partition_lanes::{D1MirrorTelemetry, DrSnapshotVerification};
 use crate::domain::settlement::DurableTxOutcome;
 use crate::domain::types::{
-    AccountRecord, AccountStatus, AuthSession, CharacterUnit, GuildRecord, OutboxEvent,
-    PlatformRole, PlayerProfileBundle, SecurityAuditEvent, SparringRoomRecord,
+    AccountRecord, AccountStatus, AuthSession, CharacterUnit, ChatMessageRecord, GuildRecord,
+    OutboxEvent, PlatformRole, PlayerProfileBundle, SecurityAuditEvent, SparringRoomRecord,
     DEFAULT_STARTING_ASTRALS, DEFAULT_STARTING_ED, DEFAULT_STARTING_KCHING, MAX_CHARACTER_SLOTS,
     PVP_START_LEVEL,
 };
@@ -43,6 +43,7 @@ use crate::plumbing::storage_telemetry::{
 use crate::plumbing::sync::SharedState;
 
 const MAX_RECENT_AUDITS: usize = 2_000;
+const MAX_CHAT_LOGS: usize = 5_000;
 const MAX_OUTBOX_EVENTS: usize = 4_096;
 const MAX_DURABLE_TX_OUTCOMES: usize = 10_000;
 const WAL_COMPACTION_THRESHOLD: u64 = 250;
@@ -59,6 +60,8 @@ struct LedgerState {
     sparring_rooms_by_id: BTreeMap<String, SparringRoomRecord>,
     outbox: Vec<OutboxEvent>,
     audits: Vec<SecurityAuditEvent>,
+    #[serde(default)]
+    chat_logs: Vec<ChatMessageRecord>,
     #[serde(default)]
     tx_outcomes: BTreeMap<String, DurableTxOutcome>,
     #[serde(default)]
@@ -218,6 +221,9 @@ enum WalOp {
     SaveEconomicPolicy {
         policy: EconomicContainmentPolicy,
     },
+    RecordChatMessage {
+        record: ChatMessageRecord,
+    },
 }
 
 struct WalMetrics {
@@ -249,6 +255,7 @@ impl Default for WalMetrics {
 #[derive(Clone)]
 struct RemoteSnapshotBridge {
     snapshot_url: String,
+    chat_log_url: String,
     internal_secret: String,
     push_lock: std::sync::Arc<Mutex<()>>,
 }
@@ -262,7 +269,7 @@ impl RemoteSnapshotBridge {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let base_url = force_url.or_else(|| {
+        let snapshot_url = force_url.or_else(|| {
             if !cf_mode {
                 return None;
             }
@@ -273,12 +280,18 @@ impl RemoteSnapshotBridge {
                 .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                 .map(|b| format!("{b}/internal/persistence/snapshot"))
         })?;
+        let chat_log_url = if let Some(prefix) = snapshot_url.strip_suffix("/snapshot") {
+            format!("{prefix}/chat-log")
+        } else {
+            format!("{}/chat-log", snapshot_url.trim_end_matches('/'))
+        };
         let internal_secret = std::env::var("HEAV3NS_INTERNAL_SECRET")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())?;
         Some(Self {
-            snapshot_url: base_url,
+            snapshot_url,
+            chat_log_url,
             internal_secret,
             push_lock: std::sync::Arc::new(Mutex::new(())),
         })
@@ -342,6 +355,33 @@ impl RemoteSnapshotBridge {
             });
         })
         .join();
+    }
+
+    fn push_chat_log(&self, record: ChatMessageRecord) {
+        let url = self.chat_log_url.clone();
+        let secret = self.internal_secret.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(6))
+                    .build()
+                else {
+                    return;
+                };
+                let _ = client
+                    .post(&url)
+                    .header("x-heav3ns-internal-secret", &secret)
+                    .json(&record)
+                    .send()
+                    .await;
+            });
+        });
     }
 }
 
@@ -449,6 +489,13 @@ fn apply_wal_op(state: &mut LedgerState, op: WalOp) {
         }
         WalOp::SaveEconomicPolicy { policy } => {
             state.economic_policy = Some(policy);
+        }
+        WalOp::RecordChatMessage { record } => {
+            state.chat_logs.push(record);
+            if state.chat_logs.len() > MAX_CHAT_LOGS {
+                let overflow = state.chat_logs.len() - MAX_CHAT_LOGS;
+                state.chat_logs.drain(..overflow);
+            }
         }
     }
 }
@@ -792,6 +839,24 @@ impl HybridGameLedger {
                     json!(policy.per_account_max_gacha),
                     json!(policy.updated_by),
                     json!(policy.updated_at),
+                ],
+            },
+            WalOp::RecordChatMessage { record } => D1MirrorBatch {
+                seq,
+                op_name: "record_chat_message".to_string(),
+                sql: "INSERT OR IGNORE INTO chat_logs (message_id, channel, realm_id, world_slug, sender_account_id, sender_uid, sender_nick, recipient_account_id, recipient_nick, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)".to_string(),
+                params: vec![
+                    json!(record.id),
+                    json!(record.channel),
+                    json!(record.realm_id),
+                    json!(record.world_slug),
+                    json!(record.sender_account_id),
+                    json!(record.sender_uid),
+                    json!(record.sender_nick),
+                    json!(record.recipient_account_id),
+                    json!(record.recipient_nick),
+                    json!(record.message),
+                    json!(record.created_at),
                 ],
             },
             _ => D1MirrorBatch {
@@ -1732,5 +1797,49 @@ impl IGameLedger for HybridGameLedger {
     fn list_recent_audits(&self, limit: usize) -> Vec<SecurityAuditEvent> {
         let guard = self.state.read();
         guard.audits.iter().rev().take(limit).cloned().collect()
+    }
+
+    fn record_chat_message(&self, record: ChatMessageRecord) -> Result<(), ServerError> {
+        self.verify_wal_ready()?;
+        {
+            let mut guard = self.state.write();
+            guard.chat_logs.push(record.clone());
+            if guard.chat_logs.len() > MAX_CHAT_LOGS {
+                let overflow = guard.chat_logs.len() - MAX_CHAT_LOGS;
+                guard.chat_logs.drain(..overflow);
+            }
+        }
+        self.append_wal(&WalOp::RecordChatMessage {
+            record: record.clone(),
+        })?;
+        if let Some(ref bridge) = self.remote_sync {
+            bridge.push_chat_log(record);
+        }
+        Ok(())
+    }
+
+    fn list_recent_chat_logs(
+        &self,
+        world_slug: Option<&str>,
+        channel: Option<&str>,
+        limit: usize,
+    ) -> Vec<ChatMessageRecord> {
+        let capped = limit.clamp(1, 500);
+        let guard = self.state.read();
+        guard
+            .chat_logs
+            .iter()
+            .rev()
+            .filter(|m| {
+                world_slug
+                    .map(|w| m.world_slug.eq_ignore_ascii_case(w))
+                    .unwrap_or(true)
+                    && channel
+                        .map(|c| m.channel.eq_ignore_ascii_case(c))
+                        .unwrap_or(true)
+            })
+            .take(capped)
+            .cloned()
+            .collect()
     }
 }

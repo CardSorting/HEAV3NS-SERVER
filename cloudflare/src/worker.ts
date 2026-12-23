@@ -553,6 +553,69 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     return edgeErrorJson(405, "method_not_allowed", "Only GET and PUT are supported.");
   }
 
+  // Internal D1 durable chat log archive writer (strictly gated by HEAV3NS_INTERNAL_SECRET)
+  if (url.pathname === "/internal/persistence/chat-log") {
+    if (!verifyInternalSecret(request, env)) {
+      return edgeErrorJson(403, "forbidden", "Invalid internal secret");
+    }
+    if (request.method !== "POST") {
+      return edgeErrorJson(405, "method_not_allowed", "Only POST is supported.");
+    }
+    if (!env.DB) {
+      return edgeErrorJson(503, "db_unavailable", "D1 DB binding not available.");
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return edgeErrorJson(400, "invalid_json", "Expected JSON chat log record.");
+    }
+    const id = String(body.id ?? "").trim();
+    const channel = String(body.channel ?? "town").trim().slice(0, 32);
+    const realmId = String(body.realm_id ?? "elrios-main").trim().slice(0, 64);
+    const worldSlug = String(body.world_slug ?? "ruben_village").trim().slice(0, 64);
+    const senderAccountId =
+      typeof body.sender_account_id === "string" && body.sender_account_id.trim()
+        ? body.sender_account_id.trim().slice(0, 64)
+        : null;
+    const senderUid = Number.isFinite(Number(body.sender_uid)) ? Math.trunc(Number(body.sender_uid)) : 0;
+    const senderNick = String(body.sender_nick ?? "Player").trim().slice(0, 64);
+    const recipientAccountId =
+      typeof body.recipient_account_id === "string" && body.recipient_account_id.trim()
+        ? body.recipient_account_id.trim().slice(0, 64)
+        : null;
+    const recipientNick =
+      typeof body.recipient_nick === "string" && body.recipient_nick.trim()
+        ? body.recipient_nick.trim().slice(0, 64)
+        : null;
+    const message = String(body.message ?? "").slice(0, 400);
+    const createdAt = String(body.created_at ?? new Date().toISOString()).slice(0, 64);
+    if (!id || !message) {
+      return edgeErrorJson(400, "invalid_chat_log", "Missing id or message.");
+    }
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO chat_logs (
+        message_id, channel, realm_id, world_slug, sender_account_id, sender_uid,
+        sender_nick, recipient_account_id, recipient_nick, message, created_at
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+    )
+      .bind(
+        id,
+        channel,
+        realmId,
+        worldSlug,
+        senderAccountId,
+        senderUid,
+        senderNick,
+        recipientAccountId,
+        recipientNick,
+        message,
+        createdAt
+      )
+      .run();
+    return Response.json({ ok: true, id });
+  }
+
   // Authenticated high-throughput R2 public asset sync bridge (strictly gated by HEAV3NS_INTERNAL_SECRET)
   if (url.pathname === "/internal/assets/object") {
     if (!verifyInternalSecret(request, env)) {

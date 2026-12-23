@@ -712,5 +712,38 @@ async fn adversarial_quotas_oversized_frame_supersede_velocity_clamp_aoi_and_zer
         .iter()
         .any(|e| e.fault == SyncBoundaryFaultKind::CrossRealmWhisperDenied));
 
+    // Verify town chat was durably persisted in the ledger (accessible to backend/admin),
+    // while a fresh relogging user receives ZERO historical chat replay!
+    let persisted = fabric
+        .ledger()
+        .list_recent_chat_logs(Some("ruben_village"), Some("town"), 20);
+    assert!(
+        persisted.iter().any(|m| m.message == "Zero-rewind chat!"),
+        "backend ledger must persist town chat durably"
+    );
+
+    let (mut ws_relog, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws_relog
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "realm_id": "elrios-main",
+                "nickname": "FreshRelogUser"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let relog_snap = recv_json(&mut ws_relog).await;
+    assert_eq!(relog_snap["type"], "world_snapshot");
+    let maybe_old_chat = tokio::time::timeout(Duration::from_millis(120), ws_relog.next()).await;
+    if let Ok(Some(Ok(WsMsg::Text(raw)))) = maybe_old_chat {
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+        assert_ne!(
+            parsed["type"], "world_chat",
+            "fresh relog user MUST NOT receive historical persisted chat!"
+        );
+    }
+
     server.abort();
 }

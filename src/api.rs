@@ -163,6 +163,7 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             get(routes_admin::get_economic_containment).put(routes_admin::put_economic_containment),
         )
         .route("/v1/admin/audit", get(routes_admin::recent_audit))
+        .route("/v1/admin/chat/logs", get(routes_admin::recent_chat_logs))
         .route(
             "/v1/admin/accounts/:account_id/contain",
             post(routes_admin::contain_account),

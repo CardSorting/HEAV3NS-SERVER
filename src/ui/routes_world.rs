@@ -881,9 +881,11 @@ async fn handle_world_socket(
                                         .world_hub()
                                         .broadcast_chat_in_room(room, &peer_id, &message)
                                     {
-                                        let _ = fabric.record_and_publish_chat(
+                                        let _ = fabric.record_and_publish_chat_with_meta(
                                             "town",
+                                            &av.realm_id,
                                             &av.world_slug,
+                                            av.account_id.clone(),
                                             av.unit_uid,
                                             &av.nickname,
                                             &clean_msg,
@@ -901,9 +903,21 @@ async fn handle_world_socket(
                                         .record_inbound_throttle(&active_realm, &peer_id);
                                     continue;
                                 }
-                                let _ = fabric
+                                if let Some((sender, recipient, clean_msg)) = fabric
                                     .world_hub()
-                                    .send_whisper(&peer_id, &to_peer_id, &message);
+                                    .send_whisper_with_meta(&peer_id, &to_peer_id, &message)
+                                {
+                                    let _ = fabric.record_whisper_log(
+                                        &sender.realm_id,
+                                        &sender.world_slug,
+                                        sender.account_id.clone(),
+                                        sender.unit_uid,
+                                        &sender.nickname,
+                                        recipient.account_id.clone(),
+                                        &recipient.nickname,
+                                        &clean_msg,
+                                    );
+                                }
                             }
                             ClientWorldMessage::SyncRequest {} => {
                                 if !sync_req_limiter.allow() {

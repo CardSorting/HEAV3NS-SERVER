@@ -82,6 +82,31 @@ pub async fn recent_audit(State(fabric): State<HeavensGameFabric>, headers: Head
     json_ok(json!({ "ok": true, "events": events }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AdminChatLogsQuery {
+    pub world_slug: Option<String>,
+    pub channel: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Admin-only persisted chat & whisper log inspection (`GET /v1/admin/chat/logs`).
+/// Strictly inaccessible to players so chat history stays durable server-side without appearing on relog.
+pub async fn recent_chat_logs(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<AdminChatLogsQuery>,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    let logs = fabric.ledger().list_recent_chat_logs(
+        q.world_slug.as_deref(),
+        q.channel.as_deref(),
+        q.limit.unwrap_or(100),
+    );
+    json_ok(json!({ "ok": true, "count": logs.len(), "messages": logs }))
+}
+
 pub async fn contain_account(
     State(fabric): State<HeavensGameFabric>,
     headers: HeaderMap,

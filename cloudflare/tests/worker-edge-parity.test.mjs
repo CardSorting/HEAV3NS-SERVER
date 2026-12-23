@@ -682,6 +682,43 @@ test("GameStreamHubDO, GameCoordinationDO, SingleFlightDO & Worker edge parity",
     ac.abort();
     const statsAfterAbort = await (await mtHub.fetch(new Request("http://stream.internal/stats"))).json();
     assert.equal(statsAfterAbort.sse_subscribers, 0, "aborted SSE subscriber must be cleaned up immediately");
+
+    // 7. Internal D1 chat log persistence bridge (strictly gated by HEAV3NS_INTERNAL_SECRET)
+    const unauthChatLog = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/chat-log", {
+        method: "POST",
+        body: JSON.stringify({ id: "msg_1", message: "hello" }),
+      }),
+      env
+    );
+    assert.equal(unauthChatLog.status, 403);
+
+    const authChatLog = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/chat-log", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-heav3ns-internal-secret": env.HEAV3NS_INTERNAL_SECRET,
+        },
+        body: JSON.stringify({
+          id: "msg_durable_1",
+          channel: "town",
+          realm_id: "elrios-main",
+          world_slug: "ruben_village",
+          sender_account_id: "acc_test_1",
+          sender_uid: 10001,
+          sender_nick: "bozoegg",
+          message: "Persisted in D1 but hidden on relog!",
+          created_at: "2026-12-23T19:30:00Z",
+        }),
+      }),
+      env
+    );
+    assert.equal(authChatLog.status, 200);
+    const savedRow = await d1.prepare("SELECT * FROM chat_logs WHERE message_id = ?1").bind("msg_durable_1").first();
+    assert.ok(savedRow, "chat log must be durably persisted into D1 chat_logs table");
+    assert.equal(savedRow.sender_nick, "bozoegg");
+    assert.equal(savedRow.message, "Persisted in D1 but hidden on relog!");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -981,15 +981,43 @@ impl HeavensGameFabric {
         sender_nick: &str,
         message: &str,
     ) -> ChatMessageRecord {
+        self.record_and_publish_chat_with_meta(
+            channel,
+            "elrios-main",
+            world_slug,
+            None,
+            sender_uid,
+            sender_nick,
+            message,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_and_publish_chat_with_meta(
+        &self,
+        channel: &str,
+        realm_id: &str,
+        world_slug: &str,
+        sender_account_id: Option<String>,
+        sender_uid: i64,
+        sender_nick: &str,
+        message: &str,
+    ) -> ChatMessageRecord {
         let rec = ChatMessageRecord {
             id: format!("msg_{}", Uuid::new_v4().simple()),
             channel: channel.to_string(),
+            realm_id: realm_id.to_string(),
             world_slug: world_slug.to_string(),
+            sender_account_id,
             sender_uid,
             sender_nick: sender_nick.to_string(),
+            recipient_account_id: None,
+            recipient_nick: None,
             message: message.chars().take(400).collect(),
             created_at: Utc::now().to_rfc3339(),
         };
+        // Durable backend persistence (CRC32 WAL + R2 snapshot + D1 chat_logs); NEVER replayed to users on relog!
+        let _ = self.ledger.record_chat_message(rec.clone());
         let _ = self.knc_chat_tx.send(rec.clone());
         self.stream_hub.publish(
             &format!("world:{world_slug}"),
@@ -1001,6 +1029,36 @@ impl HeavensGameFabric {
             "chat.message",
             serde_json::to_value(&rec).unwrap_or_else(|_| json!({})),
         );
+        rec
+    }
+
+    /// Persists a private whisper strictly to backend durable storage (NEVER published to global/world SSE streams).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_whisper_log(
+        &self,
+        realm_id: &str,
+        world_slug: &str,
+        sender_account_id: Option<String>,
+        sender_uid: i64,
+        sender_nick: &str,
+        recipient_account_id: Option<String>,
+        recipient_nick: &str,
+        message: &str,
+    ) -> ChatMessageRecord {
+        let rec = ChatMessageRecord {
+            id: format!("msg_{}", Uuid::new_v4().simple()),
+            channel: "whisper".to_string(),
+            realm_id: realm_id.to_string(),
+            world_slug: world_slug.to_string(),
+            sender_account_id,
+            sender_uid,
+            sender_nick: sender_nick.to_string(),
+            recipient_account_id,
+            recipient_nick: Some(recipient_nick.to_string()),
+            message: message.chars().take(400).collect(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _ = self.ledger.record_chat_message(rec.clone());
         rec
     }
 

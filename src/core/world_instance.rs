@@ -980,6 +980,16 @@ impl WorldInstanceHub {
         to_peer_id: &str,
         message: &str,
     ) -> Option<String> {
+        self.send_whisper_with_meta(from_peer_id, to_peer_id, message)
+            .map(|(_, _, clean)| clean)
+    }
+
+    pub fn send_whisper_with_meta(
+        &self,
+        from_peer_id: &str,
+        to_peer_id: &str,
+        message: &str,
+    ) -> Option<(WorldAvatarState, WorldAvatarState, String)> {
         let clean: String = message.trim().chars().take(240).collect();
         if clean.is_empty() || from_peer_id == to_peer_id {
             return None;
@@ -1011,6 +1021,7 @@ impl WorldInstanceHub {
         }
         let mut r = from_room.write();
         let sender = r.players.get(from_peer_id)?.clone();
+        let recipient = r.players.get(to_peer_id)?.clone();
         let ev = WorldBroadcastEvent::WorldWhisper {
             from_peer_id: sender.peer_id.clone(),
             from_nick: sender.nickname.clone(),
@@ -1025,7 +1036,7 @@ impl WorldInstanceHub {
         self.counters
             .whispers_delivered
             .fetch_add(1, Ordering::Relaxed);
-        Some(clean)
+        Some((sender, recipient, clean))
     }
 
     pub fn snapshot_for_room(&self, room: &RoomHandle) -> PeerRoomSnapshot {

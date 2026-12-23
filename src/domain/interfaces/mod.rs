@@ -21,8 +21,8 @@ use crate::domain::queue::{
 use crate::domain::settlement::DurableTxOutcome;
 use crate::domain::types::{
     AccountRecord, AccountStatus, AssetBucketClass, AuthSession, CasStateResult, CharacterUnit,
-    GuildRecord, OutboxEvent, PlayerProfileBundle, RateLimitDecision, SecurityAuditEvent,
-    SparringRoomRecord, StreamEventEnvelope,
+    ChatMessageRecord, GuildRecord, OutboxEvent, PlayerProfileBundle, RateLimitDecision,
+    SecurityAuditEvent, SparringRoomRecord, StreamEventEnvelope,
 };
 use crate::plumbing::io_loop_guard::IoCycleGuard;
 use crate::plumbing::sharded_lru::ShardedLruStats;
@@ -128,6 +128,13 @@ pub trait IGameLedger: Send + Sync {
     fn mark_outbox_dispatched(&self, event_id: &str) -> Result<(), ServerError>;
     fn record_audit(&self, event: SecurityAuditEvent) -> Result<(), ServerError>;
     fn list_recent_audits(&self, limit: usize) -> Vec<SecurityAuditEvent>;
+    fn record_chat_message(&self, record: ChatMessageRecord) -> Result<(), ServerError>;
+    fn list_recent_chat_logs(
+        &self,
+        world_slug: Option<&str>,
+        channel: Option<&str>,
+        limit: usize,
+    ) -> Vec<ChatMessageRecord>;
 }
 
 pub trait IAssetObjectStore: Send + Sync {

@@ -269,9 +269,11 @@ pub async fn send_chat(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
-    let msg = fabric.record_and_publish_chat(
+    let msg = fabric.record_and_publish_chat_with_meta(
         req.channel.as_deref().unwrap_or("village"),
+        "elrios-main",
         req.world_slug.as_deref().unwrap_or("ruben_village"),
+        Some(principal.account_id.clone()),
         principal.user_uid,
         &req.sender_nick,
         &req.message,
@@ -296,7 +298,13 @@ pub async fn events_stream(
         })
         .unwrap_or(0);
 
-    let backlog = fabric.stream_hub().backlog_since(&topic, since_id);
+    // Only replay missed SSE frames when the client explicitly supplies a positive Last-Event-ID
+    // cursor from an active session drop; fresh logins/relogs (`since_id == 0`) NEVER see old chat!
+    let backlog = if since_id > 0 {
+        fabric.stream_hub().backlog_since(&topic, since_id)
+    } else {
+        Vec::new()
+    };
     let mut rx = fabric.stream_hub().subscribe(&topic);
 
     let stream = async_stream::stream! {

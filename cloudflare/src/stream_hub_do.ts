@@ -350,23 +350,27 @@ export class GameStreamHubDO {
     const hasGap = validSince > 0 && minRow?.min_id != null && validSince < minRow.min_id - 1;
     if (hasGap) this.gapsSignaled += 1;
 
+    // Only replay historical events when the client explicitly supplies a positive Last-Event-ID
+    // cursor from an active session drop; fresh logins/relogs (`validSince === 0`) receive live events only.
     const replay =
-      subRealm === "*"
-        ? this.state.storage.sql
-            .exec<{ id: number; realm_id: string; event: string; data: string; created_at: string }>(
-              `SELECT id, realm_id, event, data, created_at FROM events WHERE id > ?1 ORDER BY id ASC LIMIT 500`,
-              validSince
-            )
-            .toArray()
-        : this.state.storage.sql
-            .exec<{ id: number; realm_id: string; event: string; data: string; created_at: string }>(
-              `SELECT id, realm_id, event, data, created_at FROM events
-               WHERE id > ?1 AND (realm_id = ?2 OR realm_id = '*')
-               ORDER BY id ASC LIMIT 500`,
-              validSince,
-              subRealm
-            )
-            .toArray();
+      validSince === 0
+        ? []
+        : subRealm === "*"
+          ? this.state.storage.sql
+              .exec<{ id: number; realm_id: string; event: string; data: string; created_at: string }>(
+                `SELECT id, realm_id, event, data, created_at FROM events WHERE id > ?1 ORDER BY id ASC LIMIT 500`,
+                validSince
+              )
+              .toArray()
+          : this.state.storage.sql
+              .exec<{ id: number; realm_id: string; event: string; data: string; created_at: string }>(
+                `SELECT id, realm_id, event, data, created_at FROM events
+                 WHERE id > ?1 AND (realm_id = ?2 OR realm_id = '*')
+                 ORDER BY id ASC LIMIT 500`,
+                validSince,
+                subRealm
+              )
+              .toArray();
 
     if ((request.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
       if (this.state.getWebSockets().length >= MAX_WS_SUBSCRIBERS) {
