@@ -22,7 +22,7 @@ npm run verify           # Full parallel gate including Rust fmt, unit/acceptanc
 
 `HEAV3NS-SERVER` runs on dedicated, `galxai-*`-isolated Cloudflare resources:
 
-- **Worker & Containers**: `heav3ns-edge-fabric` (`https://heav3ns-edge-fabric.notsosuper688651.workers.dev`)
+- **Worker & Containers**: `heav3ns-edge-fabric` (`https://api.heav3ns.com`, custom domain on zone `heav3ns.com`; serves client origin `https://play.onjoysword.top`)
 - **D1 Database**: `heav3ns-ledger` (`b3ca070c-f822-4554-945e-824d604665a8`, migrations `0001`–`0005` applied remotely)
 - **R2 Buckets**: `heav3ns-r2-private` (`ARTIFACTS`) and `heav3ns-r2-public` (`PUBLIC_ASSETS`, serving `/v1/assets/*` with `GET`/`HEAD`, RFC 7233 `206 Partial Content` Range streaming, CORS, and `1y immutable` CDN headers)
 - **KV Namespace**: `heav3ns-token-cache` (`5833df8d44b348e3aab7a37d018fc201`)

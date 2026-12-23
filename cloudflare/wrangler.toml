@@ -4,6 +4,10 @@ main = "src/worker.ts"
 compatibility_date = "2026-11-01"
 compatibility_flags = ["nodejs_compat"]
 
+routes = [
+  { pattern = "api.heav3ns.com", custom_domain = true }
+]
+
 [observability]
 enabled = true
 
@@ -15,11 +19,11 @@ head_sampling_rate = 0.1
 HEAV3NS_RUNTIME = "heav3ns-native"
 CLOUDFLARE_ACCOUNT_ID = "33f8b2564698c222880cbad3e42decad"
 CLOUDFLARE_D1_DATABASE_ID = "b3ca070c-f822-4554-945e-824d604665a8"
-HEAV3NS_PUBLIC_BASE_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev"
-HEAV3NS_CORS_ORIGINS = "https://heav3ns-client.notsosuper688651.workers.dev,https://heav3ns-client.pages.dev,capacitor://localhost,https://localhost"
-HEAV3NS_PUBLIC_ASSET_BASE_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev/v1/assets"
-HEAV3NS_CF_STREAM_HUB_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev"
-HEAV3NS_CF_COORDINATION_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev"
+HEAV3NS_PUBLIC_BASE_URL = "https://api.heav3ns.com"
+HEAV3NS_CORS_ORIGINS = "https://play.onjoysword.top,https://heav3ns-client.pages.dev,capacitor://localhost,https://localhost"
+HEAV3NS_PUBLIC_ASSET_BASE_URL = "https://api.heav3ns.com/v1/assets"
+HEAV3NS_CF_STREAM_HUB_URL = "https://api.heav3ns.com"
+HEAV3NS_CF_COORDINATION_URL = "https://api.heav3ns.com"
 HEAV3NS_APPLE_BUNDLE_ID = "com.heav3ns.app"
 HEAV3NS_GOOGLE_PACKAGE_NAME = "com.heav3ns.app"
 HEAV3NS_TRUST_FORWARDED_HOST = "1"
