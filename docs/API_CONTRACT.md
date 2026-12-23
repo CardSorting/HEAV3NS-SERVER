@@ -21,7 +21,7 @@
 | `/v1/pvp/arena/{enqueue,queue/:uid,heartbeat/:uid}` | `POST`/`GET`/`DELETE` | Public | Exact `PvpQueueClient` matchmaking contract |
 | `/api/dungeon/queue`, `/api/dungeon/queue/cancel` | `POST`/`GET` | Public | Exact `DungeonQueueClient` singular-difficulty dungeon matchmaking contract |
 | `/v1/assets/*path`, `/staging/assets/*path` | `GET` | Public | Content-addressed public GLB/manifest/audio CDN with SHA-256 ETag & `304` support |
-| `/v1/admin/security/telemetry`, `/v1/admin/audit`, `/v1/admin/accounts/:id/contain`, `/v1/admin/realms/:realm_id/quarantine` | `GET`/`POST` | Admin | Fail-closed security telemetry, abuse intelligence, audit logs, account containment, and per-realm tenant quarantine/recovery (`ADR-0009`) |
+| `/v1/admin/security/telemetry`, `/v1/admin/audit`, `/v1/admin/accounts/:id/contain`, `/v1/admin/realms/{telemetry,:realm_id/quarantine,:realm_id/quota}` | `GET`/`POST`/`PUT` | Admin | Fail-closed security telemetry, abuse intelligence, audit logs, account containment, and per-realm tenant quotas, attribution audit & quarantine (`ADR-0009`) |
 | `/v1/admin/settlement/{audit,outcomes}`, `/v1/admin/sessions/bridge` | `GET` | Admin | End-to-end finality audit report (`FinalityAuditReport`), durable tx outcomes, and live `SessionContextBridge` telemetry |
 | `/v1/admin/infra/partitions`, `/v1/admin/persistence/{dr/verify,mirror/replay,compact}` | `GET`/`POST` | Admin | Multi-lane partition health (`fnv1a-64-utf8-v1`), `GSTR\x01` DR snapshot roundtrip verification, D1 mirror DLQ replay, and explicit WAL rotation |
 | `/internal/storage/maintenance` | `POST` | Internal Secret | Cloudflare Cron hourly maintenance trigger executing bounded `RuntimeSweeper` |

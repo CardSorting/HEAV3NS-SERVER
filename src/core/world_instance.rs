@@ -1,15 +1,21 @@
 // [LAYER: CORE]
-//! Authoritative Multi-Tenant Real-Time Shared-World & Town Instance Hub (`WorldInstanceHub`).
-//! Applies GALXAI's `ADR-0008`, `ADR-0009`, `ADR-0014`, and `REPORT-043` streaming invariants:
-//! - Three-boundary tenant isolation keyed by `(realm_id, world_slug, channel_id)` with
-//!   monotonic `generation_epoch` fencing and per-realm quarantine/recovery.
-//! - 20 Hz (`50ms`) server-side movement delta coalescing (`world_delta_batch`) eliminating N²
-//!   per-move frame amplification, plus spatial Area-of-Interest (AOI) + guild visibility filtering.
-//! - Monotonic per-room `seq` + bounded `256`-entry replay ring (`resume_from_seq` & `stream_gap`).
-//! - O(1) private whisper isolation (`WorldWhisper` never enters the public room replay ring).
-//! - Full real-time telemetry (`delta_batches_sent`, `raw_moves_coalesced`, `slow_consumers_dropped`).
+//! Authoritative Per-Room Lock-Isolated Multi-Tenant Shared-World Hub (`WorldInstanceHub`).
+//!
+//! Zenith Architectural Guarantees (`ADR-0007`, GALXAI `ADR-0008`/`ADR-0009`/`ADR-0014`/`REPORT-043`):
+//! - **Per-Room Lock Isolation**: Every `(realm_id, world_slug, channel_id)` room owns an
+//!   independent `Arc<SharedState<WorldChannelRoom>>`. Hot-path movement updates, 20 Hz delta
+//!   flushes, chat/whisper fanout, and AOI filtering NEVER acquire a global write lock, so a
+//!   busy realm can never jitter-spike sibling realms.
+//! - **Three-Boundary Multi-Tenant Isolation & Quotas**: Enforces per-realm `max_players` &
+//!   `max_rooms` quotas, global realm cap, monotonic `generation_epoch` fencing, per-realm
+//!   quarantine/recovery, and a bounded `512`-entry `SyncAttributionEvent` fault audit ring.
+//! - **Zero-Rewind Seamless Resume**: `resume_from_seq` replays missed events cleanly with
+//!   strictly ascending `seq` (and `snapshot_seq` watermark fencing) without ever rewinding
+//!   positions behind a newer snapshot; stale cursors emit explicit `WorldReplayOutcome::Gap`.
+//! - **Duplicate-Account Supersede**: Reconnecting with the same authenticated `account_id`
+//!   immediately evicts any stale ghost `peer_id` via `PeerSuperseded` (`CloseFrame 4001`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,19 +25,24 @@ use tokio::sync::broadcast;
 
 use crate::domain::error::ServerError;
 pub use crate::domain::world_sync::{
-    sanitize_realm_id, sanitize_vec3, sanitize_world_slug, within_aoi, CompactMoveDelta,
-    RealmIsolationState, RealmStatus, SequencedWorldEvent, WorldAvatarState, WorldBroadcastEvent,
-    WorldInstanceSummary, WorldReplayOutcome, WorldSyncTelemetry, DEFAULT_AOI_RADIUS_CM,
-    DEFAULT_REALM_ID, MAX_PLAYERS_PER_CHANNEL, MAX_ROOM_REPLAY_RING, WORLD_TICK_INTERVAL_MS,
+    sanitize_channel_id, sanitize_realm_id, sanitize_vec3, sanitize_velocity, sanitize_world_slug,
+    within_aoi, CompactMoveDelta, RealmIsolationState, RealmResourceQuota, RealmStatus,
+    RealmTelemetrySummary, SequencedWorldEvent, SyncAttributionEvent, SyncBoundaryFaultKind,
+    WorldAvatarState, WorldBroadcastEvent, WorldInstanceSummary, WorldReplayOutcome,
+    WorldSyncTelemetry, DEFAULT_AOI_ENTER_CM, DEFAULT_AOI_EXIT_CM, DEFAULT_REALM_ID,
+    MAX_ATTRIBUTION_EVENTS, MAX_CHANNELS_PER_WORLD, MAX_GLOBAL_REALMS, MAX_PLAYERS_PER_CHANNEL,
+    MAX_ROOM_REPLAY_RING, MAX_SPEED_CM_PER_SEC, WORLD_TICK_INTERVAL_MS,
 };
 use crate::plumbing::sync::SharedState;
 
 const ROOM_BROADCAST_CAPACITY: usize = 512;
 
 type RoomKey = (String, String, String); // (realm_id, world_slug, channel_id)
+pub type RoomHandle = Arc<SharedState<WorldChannelRoom>>;
 
 pub struct JoinWorldResult {
     pub avatar: WorldAvatarState,
+    pub room: RoomHandle,
     pub snapshot: Vec<WorldAvatarState>,
     pub rx: broadcast::Receiver<SequencedWorldEvent>,
     pub generation_epoch: u64,
@@ -48,29 +59,47 @@ pub struct PeerRoomSnapshot {
     pub players: Vec<WorldAvatarState>,
 }
 
-struct WorldChannelRoom {
+pub struct WorldChannelRoom {
     realm_id: String,
     world_slug: String,
     channel_id: String,
+    generation_epoch: u64,
     next_seq: u64,
     players: HashMap<String, WorldAvatarState>,
     dirty_moves: HashMap<String, CompactMoveDelta>,
+    /// Per-viewer AOI hysteresis memory (`enter <= 3500cm`, `exit > 4000cm`) to prevent boundary flicker.
+    aoi_visible_peers: HashMap<String, HashSet<String>>,
     replay_ring: VecDeque<SequencedWorldEvent>,
     tx: broadcast::Sender<SequencedWorldEvent>,
 }
 
 impl WorldChannelRoom {
-    fn emit(
-        &mut self,
+    fn new(
+        realm_id: String,
+        world_slug: String,
+        channel_id: String,
         generation_epoch: u64,
-        event: WorldBroadcastEvent,
-        record_in_replay: bool,
-    ) -> SequencedWorldEvent {
+    ) -> Self {
+        Self {
+            realm_id,
+            world_slug,
+            channel_id,
+            generation_epoch,
+            next_seq: 0,
+            players: HashMap::new(),
+            dirty_moves: HashMap::new(),
+            aoi_visible_peers: HashMap::new(),
+            replay_ring: VecDeque::with_capacity(MAX_ROOM_REPLAY_RING),
+            tx: broadcast::channel(ROOM_BROADCAST_CAPACITY).0,
+        }
+    }
+
+    fn emit(&mut self, event: WorldBroadcastEvent, record_in_replay: bool) -> SequencedWorldEvent {
         self.next_seq += 1;
         let env = SequencedWorldEvent {
             seq: self.next_seq,
             realm_id: self.realm_id.clone(),
-            generation_epoch,
+            generation_epoch: self.generation_epoch,
             event,
         };
         if record_in_replay {
@@ -87,6 +116,7 @@ impl WorldChannelRoom {
         let current_seq = self.next_seq;
         if after_seq >= current_seq {
             return WorldReplayOutcome::Replayed {
+                requested_after: after_seq,
                 current_seq,
                 events: Vec::new(),
             };
@@ -112,6 +142,7 @@ impl WorldChannelRoom {
             .cloned()
             .collect();
         WorldReplayOutcome::Replayed {
+            requested_after: after_seq,
             current_seq,
             events,
         }
@@ -119,40 +150,56 @@ impl WorldChannelRoom {
 }
 
 #[derive(Default)]
-struct HubInner {
+struct DirectoryInner {
     realms: HashMap<String, RealmIsolationState>,
-    rooms: HashMap<RoomKey, WorldChannelRoom>,
-    peer_location: HashMap<String, RoomKey>,
+    rooms: HashMap<RoomKey, RoomHandle>,
+    peer_room: HashMap<String, (RoomKey, RoomHandle)>,
+    /// Tracks active authenticated `account_id -> peer_id` for zero-ghost reconnect superseding.
+    account_peer: HashMap<String, String>,
+    attribution_log: VecDeque<SyncAttributionEvent>,
 }
 
+impl DirectoryInner {
+    fn record_attribution(
+        &mut self,
+        realm_id: impl Into<String>,
+        peer_id: Option<String>,
+        fault: SyncBoundaryFaultKind,
+        detail: impl Into<String>,
+    ) {
+        if self.attribution_log.len() >= MAX_ATTRIBUTION_EVENTS {
+            self.attribution_log.pop_front();
+        }
+        self.attribution_log.push_back(SyncAttributionEvent {
+            realm_id: realm_id.into(),
+            peer_id,
+            fault,
+            detail: detail.into(),
+            created_at: Utc::now().to_rfc3339(),
+        });
+    }
+}
+
+#[derive(Default)]
 struct SyncCounters {
     delta_batches_sent: AtomicU64,
     raw_moves_coalesced: AtomicU64,
     replays_served: AtomicU64,
     gaps_signaled: AtomicU64,
     whispers_delivered: AtomicU64,
+    cross_realm_violations_denied: AtomicU64,
+    quota_rejections_total: AtomicU64,
     slow_consumers_dropped: AtomicU64,
     inbound_throttled_total: AtomicU64,
+    oversized_frames_rejected: AtomicU64,
+    hello_timeouts_evicted: AtomicU64,
+    zombie_timeouts_evicted: AtomicU64,
+    duplicate_peers_superseded: AtomicU64,
     aoi_deltas_filtered: AtomicU64,
 }
 
-impl Default for SyncCounters {
-    fn default() -> Self {
-        Self {
-            delta_batches_sent: AtomicU64::new(0),
-            raw_moves_coalesced: AtomicU64::new(0),
-            replays_served: AtomicU64::new(0),
-            gaps_signaled: AtomicU64::new(0),
-            whispers_delivered: AtomicU64::new(0),
-            slow_consumers_dropped: AtomicU64::new(0),
-            inbound_throttled_total: AtomicU64::new(0),
-            aoi_deltas_filtered: AtomicU64::new(0),
-        }
-    }
-}
-
 pub struct WorldInstanceHub {
-    inner: SharedState<HubInner>,
+    dir: SharedState<DirectoryInner>,
     counters: SyncCounters,
     tick_loop_started: AtomicBool,
 }
@@ -166,7 +213,7 @@ impl Default for WorldInstanceHub {
 impl WorldInstanceHub {
     pub fn new() -> Self {
         Self {
-            inner: SharedState::default(),
+            dir: SharedState::default(),
             counters: SyncCounters::default(),
             tick_loop_started: AtomicBool::new(false),
         }
@@ -192,49 +239,67 @@ impl WorldInstanceHub {
     }
 
     fn ensure_realm_locked<'a>(
-        realms: &'a mut HashMap<String, RealmIsolationState>,
+        dir: &'a mut DirectoryInner,
         realm_id: &str,
-    ) -> &'a RealmIsolationState {
-        realms
+    ) -> Result<&'a RealmIsolationState, ServerError> {
+        if !dir.realms.contains_key(realm_id) && dir.realms.len() >= MAX_GLOBAL_REALMS {
+            return Err(ServerError::Unavailable(
+                "global_realm_cap_exceeded".to_string(),
+            ));
+        }
+        Ok(dir
+            .realms
             .entry(realm_id.to_string())
             .or_insert_with(|| RealmIsolationState {
                 realm_id: realm_id.to_string(),
                 status: RealmStatus::Active,
                 generation_epoch: 1,
+                quota: RealmResourceQuota::default(),
                 quarantine_reason: None,
                 updated_at: Utc::now().to_rfc3339(),
-            })
+            }))
     }
 
-    fn realm_epoch_locked(inner: &HubInner, realm_id: &str) -> u64 {
-        inner
-            .realms
-            .get(realm_id)
-            .map(|r| r.generation_epoch)
-            .unwrap_or(1)
+    fn realm_usage_locked(dir: &DirectoryInner, realm_id: &str) -> (usize, usize) {
+        let mut players = 0usize;
+        let mut rooms = 0usize;
+        for ((r, _, _), handle) in &dir.rooms {
+            if r == realm_id {
+                let count = handle.read().players.len();
+                if count > 0 {
+                    rooms += 1;
+                    players += count;
+                }
+            }
+        }
+        (players, rooms)
     }
 
     fn choose_channel_locked(
-        inner: &HubInner,
+        dir: &DirectoryInner,
         realm_id: &str,
         world_slug: &str,
         preferred_channel: Option<&str>,
     ) -> String {
-        if let Some(pref) = preferred_channel.map(str::trim).filter(|s| !s.is_empty()) {
-            let key = (
-                realm_id.to_string(),
-                world_slug.to_string(),
-                pref.to_string(),
-            );
-            let count = inner.rooms.get(&key).map(|r| r.players.len()).unwrap_or(0);
+        if let Some(pref) = preferred_channel.and_then(sanitize_channel_id) {
+            let key = (realm_id.to_string(), world_slug.to_string(), pref.clone());
+            let count = dir
+                .rooms
+                .get(&key)
+                .map(|r| r.read().players.len())
+                .unwrap_or(0);
             if count < MAX_PLAYERS_PER_CHANNEL {
-                return pref.to_string();
+                return pref;
             }
         }
-        for idx in 1..=32u32 {
+        for idx in 1..=(MAX_CHANNELS_PER_WORLD as u32) {
             let ch = format!("ch-{idx}");
             let key = (realm_id.to_string(), world_slug.to_string(), ch.clone());
-            let count = inner.rooms.get(&key).map(|r| r.players.len()).unwrap_or(0);
+            let count = dir
+                .rooms
+                .get(&key)
+                .map(|r| r.read().players.len())
+                .unwrap_or(0);
             if count < MAX_PLAYERS_PER_CHANNEL {
                 return ch;
             }
@@ -242,38 +307,75 @@ impl WorldInstanceHub {
         "ch-1".to_string()
     }
 
-    fn leave_locked(inner: &mut HubInner, peer_id: &str) {
-        let Some(old_loc) = inner.peer_location.remove(peer_id) else {
-            return;
-        };
-        let epoch = Self::realm_epoch_locked(inner, &old_loc.0);
-        let mut remove_room = false;
-        if let Some(room) = inner.rooms.get_mut(&old_loc) {
-            room.dirty_moves.remove(peer_id);
-            if let Some(removed) = room.players.remove(peer_id) {
-                let online_count = room.players.len();
+    fn detach_peer_locked(
+        dir: &mut DirectoryInner,
+        peer_id: &str,
+    ) -> Option<(RoomKey, RoomHandle)> {
+        let entry = dir.peer_room.remove(peer_id)?;
+        dir.account_peer.retain(|_, pid| pid != peer_id);
+        Some(entry)
+    }
+
+    fn leave_room_and_prune(
+        dir: &SharedState<DirectoryInner>,
+        key: RoomKey,
+        room: RoomHandle,
+        peer_id: &str,
+    ) {
+        let should_prune = {
+            let mut r = room.write();
+            r.dirty_moves.remove(peer_id);
+            r.aoi_visible_peers.remove(peer_id);
+            for vis in r.aoi_visible_peers.values_mut() {
+                vis.remove(peer_id);
+            }
+            if let Some(removed) = r.players.remove(peer_id) {
+                let online_count = r.players.len();
                 let ev = WorldBroadcastEvent::PlayerLeave {
                     peer_id: removed.peer_id,
                     nickname: removed.nickname,
-                    realm_id: room.realm_id.clone(),
-                    world_slug: room.world_slug.clone(),
-                    channel_id: room.channel_id.clone(),
+                    realm_id: r.realm_id.clone(),
+                    world_slug: r.world_slug.clone(),
+                    channel_id: r.channel_id.clone(),
                     online_count,
                 };
-                room.emit(epoch, ev, true);
+                r.emit(ev, true);
             }
-            if room.players.is_empty() && room.tx.receiver_count() == 0 {
-                remove_room = true;
+            r.players.is_empty() && r.tx.receiver_count() == 0
+        };
+        if should_prune {
+            let mut d = dir.write();
+            if let Some(cur) = d.rooms.get(&key) {
+                let r = cur.read();
+                if r.players.is_empty() && r.tx.receiver_count() == 0 {
+                    drop(r);
+                    d.rooms.remove(&key);
+                }
             }
         }
-        if remove_room {
-            inner.rooms.remove(&old_loc);
-        }
+    }
+
+    /// Updates a realm's per-tenant player & room quotas (`ADR-0009`).
+    pub fn set_realm_quota(
+        &self,
+        realm_id: &str,
+        quota: RealmResourceQuota,
+    ) -> Result<RealmIsolationState, ServerError> {
+        let clean_realm = sanitize_realm_id(realm_id);
+        let clamped = RealmResourceQuota {
+            max_players: quota.max_players.clamp(1, 16_384),
+            max_rooms: quota.max_rooms.clamp(1, 1_024),
+        };
+        let mut d = self.dir.write();
+        Self::ensure_realm_locked(&mut d, &clean_realm)?;
+        let entry = d.realms.get_mut(&clean_realm).expect("realm ensured");
+        entry.quota = clamped;
+        entry.updated_at = Utc::now().to_rfc3339();
+        Ok(entry.clone())
     }
 
     /// Quarantines a single realm tenant (`ADR-0009`): bumps `generation_epoch`, broadcasts
     /// `RealmQuarantined` to rooms in ONLY that realm, and evicts all avatars in that realm.
-    /// Sibling realms remain 100% unaffected.
     pub fn quarantine_realm(&self, realm_id: &str, reason: &str) -> (RealmIsolationState, usize) {
         let clean_realm = sanitize_realm_id(realm_id);
         let clean_reason: String = reason.trim().chars().take(160).collect();
@@ -283,59 +385,74 @@ impl WorldInstanceHub {
             clean_reason
         };
 
-        let mut guard = self.inner.write();
-        let entry =
-            guard
-                .realms
-                .entry(clean_realm.clone())
-                .or_insert_with(|| RealmIsolationState {
-                    realm_id: clean_realm.clone(),
-                    status: RealmStatus::Active,
-                    generation_epoch: 1,
-                    quarantine_reason: None,
-                    updated_at: Utc::now().to_rfc3339(),
-                });
-        entry.status = RealmStatus::Quarantined;
-        entry.generation_epoch += 1;
-        entry.quarantine_reason = Some(clean_reason.clone());
-        entry.updated_at = Utc::now().to_rfc3339();
-        let state = entry.clone();
+        let (state, realm_rooms) = {
+            let mut d = self.dir.write();
+            let entry =
+                d.realms
+                    .entry(clean_realm.clone())
+                    .or_insert_with(|| RealmIsolationState {
+                        realm_id: clean_realm.clone(),
+                        status: RealmStatus::Active,
+                        generation_epoch: 1,
+                        quota: RealmResourceQuota::default(),
+                        quarantine_reason: None,
+                        updated_at: Utc::now().to_rfc3339(),
+                    });
+            entry.status = RealmStatus::Quarantined;
+            entry.generation_epoch += 1;
+            entry.quarantine_reason = Some(clean_reason.clone());
+            entry.updated_at = Utc::now().to_rfc3339();
+            let state = entry.clone();
 
-        let room_keys: Vec<RoomKey> = guard
-            .rooms
-            .keys()
-            .filter(|(r, _, _)| r == &clean_realm)
-            .cloned()
-            .collect();
+            let rooms: Vec<(RoomKey, RoomHandle)> = d
+                .rooms
+                .iter()
+                .filter(|((r, _, _), _)| r == &clean_realm)
+                .map(|(k, h)| (k.clone(), Arc::clone(h)))
+                .collect();
+            d.record_attribution(
+                &clean_realm,
+                None,
+                SyncBoundaryFaultKind::RealmQuarantined,
+                format!("epoch={} reason={clean_reason}", state.generation_epoch),
+            );
+            (state, rooms)
+        };
 
         let mut evicted_peers = Vec::new();
-        for key in &room_keys {
-            if let Some(room) = guard.rooms.get_mut(key) {
-                evicted_peers.extend(room.players.keys().cloned());
-                room.players.clear();
-                room.dirty_moves.clear();
-                room.emit(
-                    state.generation_epoch,
-                    WorldBroadcastEvent::RealmQuarantined {
-                        realm_id: clean_realm.clone(),
-                        generation_epoch: state.generation_epoch,
-                        reason: clean_reason.clone(),
-                    },
-                    false,
-                );
+        for (_, handle) in &realm_rooms {
+            let mut room = handle.write();
+            room.generation_epoch = state.generation_epoch;
+            evicted_peers.extend(room.players.keys().cloned());
+            room.players.clear();
+            room.dirty_moves.clear();
+            room.aoi_visible_peers.clear();
+            room.emit(
+                WorldBroadcastEvent::RealmQuarantined {
+                    realm_id: clean_realm.clone(),
+                    generation_epoch: state.generation_epoch,
+                    reason: clean_reason.clone(),
+                },
+                false,
+            );
+        }
+
+        if !evicted_peers.is_empty() || !realm_rooms.is_empty() {
+            let mut d = self.dir.write();
+            for pid in &evicted_peers {
+                d.peer_room.remove(pid);
             }
-        }
-        for peer_id in &evicted_peers {
-            guard.peer_location.remove(peer_id);
-        }
-        for key in room_keys {
-            if guard
-                .rooms
-                .get(&key)
-                .map(|r| r.players.is_empty() && r.tx.receiver_count() == 0)
-                .unwrap_or(false)
-            {
-                guard.rooms.remove(&key);
+            let ev_set: HashSet<&str> = evicted_peers.iter().map(String::as_str).collect();
+            d.account_peer
+                .retain(|_, pid| !ev_set.contains(pid.as_str()));
+            for (k, _) in &realm_rooms {
+                if let Some(cur) = d.rooms.get(k) {
+                    let r = cur.read();
+                    if r.players.is_empty() && r.tx.receiver_count() == 0 {
+                        drop(r);
+                        d.rooms.remove(k);
+                    }
+                }
             }
         }
         (state, evicted_peers.len())
@@ -344,35 +461,67 @@ impl WorldInstanceHub {
     /// Re-activates a previously quarantined realm with a bumped `generation_epoch`.
     pub fn recover_realm(&self, realm_id: &str) -> RealmIsolationState {
         let clean_realm = sanitize_realm_id(realm_id);
-        let mut guard = self.inner.write();
-        let entry =
-            guard
-                .realms
-                .entry(clean_realm.clone())
-                .or_insert_with(|| RealmIsolationState {
-                    realm_id: clean_realm,
-                    status: RealmStatus::Active,
-                    generation_epoch: 1,
-                    quarantine_reason: None,
-                    updated_at: Utc::now().to_rfc3339(),
-                });
+        let mut d = self.dir.write();
+        let entry = d
+            .realms
+            .entry(clean_realm.clone())
+            .or_insert_with(|| RealmIsolationState {
+                realm_id: clean_realm.clone(),
+                status: RealmStatus::Active,
+                generation_epoch: 1,
+                quota: RealmResourceQuota::default(),
+                quarantine_reason: None,
+                updated_at: Utc::now().to_rfc3339(),
+            });
         entry.status = RealmStatus::Active;
         entry.generation_epoch += 1;
         entry.quarantine_reason = None;
         entry.updated_at = Utc::now().to_rfc3339();
-        entry.clone()
+        let out = entry.clone();
+        d.record_attribution(
+            &clean_realm,
+            None,
+            SyncBoundaryFaultKind::RealmRecovered,
+            format!("recovered at epoch={}", out.generation_epoch),
+        );
+        out
     }
 
     pub fn list_realms(&self) -> Vec<RealmIsolationState> {
-        let guard = self.inner.read();
-        let mut out: Vec<RealmIsolationState> = guard.realms.values().cloned().collect();
+        let d = self.dir.read();
+        let mut out: Vec<RealmIsolationState> = d.realms.values().cloned().collect();
         out.sort_by(|a, b| a.realm_id.cmp(&b.realm_id));
         out
     }
 
+    pub fn realm_telemetry(&self) -> Vec<RealmTelemetrySummary> {
+        let d = self.dir.read();
+        let mut out: Vec<RealmTelemetrySummary> = d
+            .realms
+            .values()
+            .map(|r| {
+                let (online_players, active_rooms) = Self::realm_usage_locked(&d, &r.realm_id);
+                RealmTelemetrySummary {
+                    realm: r.clone(),
+                    online_players,
+                    active_rooms,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.realm.realm_id.cmp(&b.realm.realm_id));
+        out
+    }
+
+    pub fn attribution_events(&self, limit: usize) -> Vec<SyncAttributionEvent> {
+        let d = self.dir.read();
+        let take = limit.clamp(1, MAX_ATTRIBUTION_EVENTS);
+        d.attribution_log.iter().rev().take(take).cloned().collect()
+    }
+
     /// Atomically places `avatar` into `(realm_id, world_slug, channel_id)` (leaving any prior
-    /// room), enforces `ADR-0009` realm quarantine fencing, computes optional `resume_from_seq`
-    /// replay or `stream_gap`, and broadcasts `PlayerJoin`.
+    /// room), enforces `ADR-0009` quarantine & realm quotas, supersedes duplicate authenticated
+    /// ghost peers, computes `resume_from_seq` replay or `Gap`, and returns a direct `RoomHandle`
+    /// for lock-isolated hot-path streaming.
     pub fn join_or_transfer(
         &self,
         mut avatar: WorldAvatarState,
@@ -382,93 +531,217 @@ impl WorldInstanceHub {
         avatar.realm_id = sanitize_realm_id(&avatar.realm_id);
         avatar.world_slug = sanitize_world_slug(&avatar.world_slug);
         avatar.pos = sanitize_vec3(avatar.pos);
-        avatar.vel = sanitize_vec3(avatar.vel);
+        avatar.vel = sanitize_velocity(avatar.vel);
         avatar.updated_at_ms = Utc::now().timestamp_millis();
 
-        let mut guard = self.inner.write();
-        let realm_state = Self::ensure_realm_locked(&mut guard.realms, &avatar.realm_id).clone();
-        if realm_state.status == RealmStatus::Quarantined {
-            return Err(ServerError::Unavailable(format!(
-                "realm_quarantined:{}",
-                realm_state
-                    .quarantine_reason
-                    .unwrap_or_else(|| "realm_unavailable".to_string())
-            )));
-        }
-
-        Self::leave_locked(&mut guard, &avatar.peer_id);
-
-        let channel_id = Self::choose_channel_locked(
-            &guard,
-            &avatar.realm_id,
-            &avatar.world_slug,
-            preferred_channel,
-        );
-        avatar.channel_id = channel_id.clone();
-
-        let room_key = (
-            avatar.realm_id.clone(),
-            avatar.world_slug.clone(),
-            channel_id.clone(),
-        );
-        let room = guard
-            .rooms
-            .entry(room_key.clone())
-            .or_insert_with(|| WorldChannelRoom {
-                realm_id: avatar.realm_id.clone(),
-                world_slug: avatar.world_slug.clone(),
-                channel_id: channel_id.clone(),
-                next_seq: 0,
-                players: HashMap::new(),
-                dirty_moves: HashMap::new(),
-                replay_ring: VecDeque::with_capacity(MAX_ROOM_REPLAY_RING),
-                tx: broadcast::channel(ROOM_BROADCAST_CAPACITY).0,
-            });
-
-        let replay = match resume_from_seq.filter(|s| *s > 0) {
-            Some(after) => {
-                let outcome = room.replay_after(after);
-                match &outcome {
-                    WorldReplayOutcome::Replayed { events, .. } if !events.is_empty() => {
-                        self.counters.replays_served.fetch_add(1, Ordering::Relaxed);
-                    }
-                    WorldReplayOutcome::Gap { .. } => {
-                        self.counters.gaps_signaled.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
+        // Phase 1: Validate realm policy, quotas, duplicate-account supersede, and resolve room handle under directory lock.
+        let (prior_entry, superseded_entry, room_key, room_handle, generation_epoch) = {
+            let mut d = self.dir.write();
+            let realm_state = match Self::ensure_realm_locked(&mut d, &avatar.realm_id) {
+                Ok(s) => s.clone(),
+                Err(e) => {
+                    self.counters
+                        .quota_rejections_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    d.record_attribution(
+                        &avatar.realm_id,
+                        Some(avatar.peer_id.clone()),
+                        SyncBoundaryFaultKind::GlobalRealmCapExceeded,
+                        e.to_string(),
+                    );
+                    return Err(e);
                 }
-                outcome
+            };
+            if realm_state.status == RealmStatus::Quarantined {
+                return Err(ServerError::Unavailable(format!(
+                    "realm_quarantined:{}",
+                    realm_state
+                        .quarantine_reason
+                        .unwrap_or_else(|| "realm_unavailable".to_string())
+                )));
             }
-            None => WorldReplayOutcome::NoneRequested,
+
+            // Check per-realm player quota (excluding self if transferring within the same realm)
+            let already_in_same_realm = d
+                .peer_room
+                .get(&avatar.peer_id)
+                .map(|((r, _, _), _)| r == &avatar.realm_id)
+                .unwrap_or(false);
+            let (realm_players, realm_rooms) = Self::realm_usage_locked(&d, &avatar.realm_id);
+            if !already_in_same_realm && realm_players >= realm_state.quota.max_players {
+                self.counters
+                    .quota_rejections_total
+                    .fetch_add(1, Ordering::Relaxed);
+                d.record_attribution(
+                    &avatar.realm_id,
+                    Some(avatar.peer_id.clone()),
+                    SyncBoundaryFaultKind::RealmQuotaExceeded,
+                    format!(
+                        "realm player cap reached ({}/{})",
+                        realm_players, realm_state.quota.max_players
+                    ),
+                );
+                return Err(ServerError::Unavailable(
+                    "realm_player_quota_exceeded".to_string(),
+                ));
+            }
+
+            let channel_id = Self::choose_channel_locked(
+                &d,
+                &avatar.realm_id,
+                &avatar.world_slug,
+                preferred_channel,
+            );
+            avatar.channel_id = channel_id.clone();
+            let target_key = (
+                avatar.realm_id.clone(),
+                avatar.world_slug.clone(),
+                channel_id.clone(),
+            );
+            let creating_new_room = !d.rooms.contains_key(&target_key);
+            if creating_new_room && realm_rooms >= realm_state.quota.max_rooms {
+                self.counters
+                    .quota_rejections_total
+                    .fetch_add(1, Ordering::Relaxed);
+                d.record_attribution(
+                    &avatar.realm_id,
+                    Some(avatar.peer_id.clone()),
+                    SyncBoundaryFaultKind::RealmQuotaExceeded,
+                    format!(
+                        "realm room cap reached ({}/{})",
+                        realm_rooms, realm_state.quota.max_rooms
+                    ),
+                );
+                return Err(ServerError::Unavailable(
+                    "realm_room_quota_exceeded".to_string(),
+                ));
+            }
+
+            let prior = Self::detach_peer_locked(&mut d, &avatar.peer_id);
+
+            // Supersede any stale ghost peer belonging to the SAME authenticated account_id!
+            let superseded = if let Some(ref aid) = avatar.account_id {
+                if let Some(old_pid) = d.account_peer.get(aid).cloned() {
+                    if old_pid != avatar.peer_id {
+                        self.counters
+                            .duplicate_peers_superseded
+                            .fetch_add(1, Ordering::Relaxed);
+                        d.record_attribution(
+                            &avatar.realm_id,
+                            Some(old_pid.clone()),
+                            SyncBoundaryFaultKind::DuplicateAccountSuperseded,
+                            format!("superseded by peer {}", avatar.peer_id),
+                        );
+                        Self::detach_peer_locked(&mut d, &old_pid).map(|(k, h)| (old_pid, k, h))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let handle = d
+                .rooms
+                .entry(target_key.clone())
+                .or_insert_with(|| {
+                    Arc::new(SharedState::new(WorldChannelRoom::new(
+                        avatar.realm_id.clone(),
+                        avatar.world_slug.clone(),
+                        channel_id.clone(),
+                        realm_state.generation_epoch,
+                    )))
+                })
+                .clone();
+
+            d.peer_room.insert(
+                avatar.peer_id.clone(),
+                (target_key.clone(), Arc::clone(&handle)),
+            );
+            if let Some(ref aid) = avatar.account_id {
+                d.account_peer.insert(aid.clone(), avatar.peer_id.clone());
+            }
+            (
+                prior,
+                superseded,
+                target_key,
+                handle,
+                realm_state.generation_epoch,
+            )
         };
 
-        room.players.insert(avatar.peer_id.clone(), avatar.clone());
-        let snapshot: Vec<WorldAvatarState> = room.players.values().cloned().collect();
-        let online_count = snapshot.len();
-        let rx = room.tx.subscribe();
-        let env = room.emit(
-            realm_state.generation_epoch,
-            WorldBroadcastEvent::PlayerJoin {
-                avatar: avatar.clone(),
-                online_count,
-            },
-            true,
-        );
-        guard.peer_location.insert(avatar.peer_id.clone(), room_key);
+        // Phase 2: Leave old room & supersede stale ghost peer OUTSIDE directory lock.
+        if let Some((old_key, old_room)) = prior_entry {
+            if old_key != room_key {
+                Self::leave_room_and_prune(&self.dir, old_key, old_room, &avatar.peer_id);
+            }
+        }
+        if let Some((old_pid, sup_key, sup_room)) = superseded_entry {
+            {
+                let mut r = sup_room.write();
+                r.emit(
+                    WorldBroadcastEvent::PeerSuperseded {
+                        superseded_peer_id: old_pid.clone(),
+                        reason: "duplicate_account_reconnected".to_string(),
+                    },
+                    false,
+                );
+            }
+            Self::leave_room_and_prune(&self.dir, sup_key, sup_room, &old_pid);
+        }
+
+        // Phase 3: Lock ONLY the target room for atomic join + replay evaluation + broadcast subscribe.
+        let (snapshot, rx, room_seq, replay) = {
+            let mut room = room_handle.write();
+            room.generation_epoch = generation_epoch;
+            let replay = match resume_from_seq.filter(|s| *s > 0) {
+                Some(after) => {
+                    let outcome = room.replay_after(after);
+                    match &outcome {
+                        WorldReplayOutcome::Replayed { events, .. } if !events.is_empty() => {
+                            self.counters.replays_served.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WorldReplayOutcome::Gap { .. } => {
+                            self.counters.gaps_signaled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    outcome
+                }
+                None => WorldReplayOutcome::NoneRequested,
+            };
+            room.players.insert(avatar.peer_id.clone(), avatar.clone());
+            let snapshot: Vec<WorldAvatarState> = room.players.values().cloned().collect();
+            let online_count = snapshot.len();
+            let rx = room.tx.subscribe();
+            let env = room.emit(
+                WorldBroadcastEvent::PlayerJoin {
+                    avatar: avatar.clone(),
+                    online_count,
+                },
+                true,
+            );
+            (snapshot, rx, env.seq, replay)
+        };
+
         Ok(JoinWorldResult {
             avatar,
+            room: room_handle,
             snapshot,
             rx,
-            generation_epoch: realm_state.generation_epoch,
-            room_seq: env.seq,
+            generation_epoch,
+            room_seq,
             replay,
         })
     }
 
-    /// Records movement into the room's coalescing dirty map; flushed at 20 Hz (`50ms`) as a
-    /// compact `WorldDeltaBatch` frame (`ADR-0014`).
-    pub fn update_movement(
+    /// Hot-path movement update locked ONLY on the caller's `RoomHandle` (zero global lock!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_movement_in_room(
         &self,
+        room: &RoomHandle,
         peer_id: &str,
         pos: [f32; 3],
         vel: [f32; 3],
@@ -477,14 +750,12 @@ impl WorldInstanceHub {
         pose_id: Option<String>,
     ) -> Option<WorldAvatarState> {
         let clean_pos = sanitize_vec3(pos);
-        let clean_vel = sanitize_vec3(vel);
+        let clean_vel = sanitize_velocity(vel);
         let clean_anim: String = anim_state.trim().chars().take(32).collect();
         let now_ms = Utc::now().timestamp_millis();
 
-        let mut guard = self.inner.write();
-        let loc = guard.peer_location.get(peer_id)?.clone();
-        let room = guard.rooms.get_mut(&loc)?;
-        let avatar = room.players.get_mut(peer_id)?;
+        let mut r = room.write();
+        let avatar = r.players.get_mut(peer_id)?;
         avatar.pos = clean_pos;
         avatar.vel = clean_vel;
         avatar.is_right = is_right;
@@ -505,11 +776,7 @@ impl WorldInstanceHub {
             pose_id: out.pose_id.clone(),
             updated_at_ms: now_ms,
         };
-        if room
-            .dirty_moves
-            .insert(out.peer_id.clone(), delta)
-            .is_some()
-        {
+        if r.dirty_moves.insert(out.peer_id.clone(), delta).is_some() {
             self.counters
                 .raw_moves_coalesced
                 .fetch_add(1, Ordering::Relaxed);
@@ -517,26 +784,36 @@ impl WorldInstanceHub {
         Some(out)
     }
 
-    /// Flushes all rooms with pending dirty movement deltas into compact `WorldDeltaBatch` frames.
-    /// Called automatically every `50ms` (20 Hz) and callable deterministically in tests.
-    pub fn flush_dirty_deltas(&self) -> usize {
-        let now_ms = Utc::now().timestamp_millis();
-        let mut guard = self.inner.write();
-        let epochs: HashMap<String, u64> = guard
-            .realms
-            .iter()
-            .map(|(k, v)| (k.clone(), v.generation_epoch))
-            .collect();
+    /// Convenience wrapper when caller only has `peer_id`.
+    pub fn update_movement(
+        &self,
+        peer_id: &str,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        is_right: bool,
+        anim_state: String,
+        pose_id: Option<String>,
+    ) -> Option<WorldAvatarState> {
+        let room = self.dir.read().peer_room.get(peer_id)?.1.clone();
+        self.update_movement_in_room(&room, peer_id, pos, vel, is_right, anim_state, pose_id)
+    }
 
+    /// Flushes dirty movement deltas per-room without holding any global write lock!
+    pub fn flush_dirty_deltas(&self) -> usize {
+        let rooms: Vec<RoomHandle> = self.dir.read().rooms.values().cloned().collect();
+        let now_ms = Utc::now().timestamp_millis();
         let mut batches_emitted = 0usize;
-        for room in guard.rooms.values_mut() {
-            if room.dirty_moves.is_empty() {
+        for handle in rooms {
+            // Fast read-check to skip idle rooms without acquiring a write lock
+            if handle.read().dirty_moves.is_empty() {
                 continue;
             }
-            let deltas: Vec<CompactMoveDelta> = room.dirty_moves.drain().map(|(_, d)| d).collect();
-            let epoch = epochs.get(&room.realm_id).copied().unwrap_or(1);
-            room.emit(
-                epoch,
+            let mut r = handle.write();
+            if r.dirty_moves.is_empty() {
+                continue;
+            }
+            let deltas: Vec<CompactMoveDelta> = r.dirty_moves.drain().map(|(_, d)| d).collect();
+            r.emit(
                 WorldBroadcastEvent::WorldDeltaBatch {
                     server_ms: now_ms,
                     deltas,
@@ -553,38 +830,56 @@ impl WorldInstanceHub {
         batches_emitted
     }
 
-    /// Filters a `WorldDeltaBatch` for `viewer_peer_id`: excludes self-echo and remote peers
-    /// outside spatial AOI (`DEFAULT_AOI_RADIUS_CM`), while ALWAYS preserving same-guild peers.
-    pub fn filter_batch_for_peer(
+    /// Filters a `WorldDeltaBatch` for `viewer_peer_id` using spatial AOI hysteresis
+    /// (`enter <= 3500cm`, `exit > 4000cm`) and always-visible guild mates.
+    pub fn filter_batch_for_peer_in_room(
         &self,
+        room: &RoomHandle,
         viewer_peer_id: &str,
         deltas: &[CompactMoveDelta],
     ) -> Vec<CompactMoveDelta> {
-        let guard = self.inner.read();
-        let Some(loc) = guard.peer_location.get(viewer_peer_id) else {
-            return Vec::new();
-        };
-        let Some(room) = guard.rooms.get(loc) else {
-            return Vec::new();
-        };
-        let Some(viewer) = room.players.get(viewer_peer_id) else {
+        let mut r = room.write();
+        let Some(viewer) = r.players.get(viewer_peer_id).cloned() else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(deltas.len());
         let mut filtered = 0u64;
-        for d in deltas {
+
+        // Collect guild match flags before mutating aoi_visible_peers
+        let guild_matches: Vec<bool> = deltas
+            .iter()
+            .map(|d| {
+                viewer.guild_name.as_deref().is_some_and(|vg| {
+                    r.players
+                        .get(&d.peer_id)
+                        .and_then(|p| p.guild_name.as_deref())
+                        == Some(vg)
+                })
+            })
+            .collect();
+
+        let vis_set = r
+            .aoi_visible_peers
+            .entry(viewer_peer_id.to_string())
+            .or_default();
+
+        for (d, same_guild) in deltas.iter().zip(guild_matches) {
             if d.peer_id == viewer_peer_id {
                 continue;
             }
-            let same_guild = viewer.guild_name.as_deref().is_some_and(|vg| {
-                room.players
-                    .get(&d.peer_id)
-                    .and_then(|p| p.guild_name.as_deref())
-                    == Some(vg)
-            });
-            if same_guild || within_aoi(viewer.pos, d.pos, DEFAULT_AOI_RADIUS_CM) {
+            let was_visible = vis_set.contains(&d.peer_id);
+            let keep = if same_guild {
+                true
+            } else if was_visible {
+                within_aoi(viewer.pos, d.pos, DEFAULT_AOI_EXIT_CM)
+            } else {
+                within_aoi(viewer.pos, d.pos, DEFAULT_AOI_ENTER_CM)
+            };
+            if keep {
+                vis_set.insert(d.peer_id.clone());
                 out.push(d.clone());
             } else {
+                vis_set.remove(&d.peer_id);
                 filtered += 1;
             }
         }
@@ -597,8 +892,9 @@ impl WorldInstanceHub {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn update_appearance(
+    pub fn update_appearance_in_room(
         &self,
+        room: &RoomHandle,
         peer_id: &str,
         nickname: Option<String>,
         hero_id: Option<String>,
@@ -609,11 +905,8 @@ impl WorldInstanceHub {
         mount_id: Option<String>,
         pet_id: Option<String>,
     ) -> Option<WorldAvatarState> {
-        let mut guard = self.inner.write();
-        let loc = guard.peer_location.get(peer_id)?.clone();
-        let epoch = Self::realm_epoch_locked(&guard, &loc.0);
-        let room = guard.rooms.get_mut(&loc)?;
-        let avatar = room.players.get_mut(peer_id)?;
+        let mut r = room.write();
+        let avatar = r.players.get_mut(peer_id)?;
         if let Some(n) = nickname.filter(|s| !s.trim().is_empty()) {
             avatar.nickname = n.trim().chars().take(24).collect();
         }
@@ -636,8 +929,7 @@ impl WorldInstanceHub {
         avatar.pet_id = pet_id;
         avatar.updated_at_ms = Utc::now().timestamp_millis();
         let out = avatar.clone();
-        room.emit(
-            epoch,
+        r.emit(
             WorldBroadcastEvent::PlayerAppearance {
                 avatar: out.clone(),
             },
@@ -646,8 +938,9 @@ impl WorldInstanceHub {
         Some(out)
     }
 
-    pub fn broadcast_chat(
+    pub fn broadcast_chat_in_room(
         &self,
+        room: &RoomHandle,
         peer_id: &str,
         message: &str,
     ) -> Option<(WorldAvatarState, String)> {
@@ -655,26 +948,32 @@ impl WorldInstanceHub {
         if clean.is_empty() {
             return None;
         }
-        let mut guard = self.inner.write();
-        let loc = guard.peer_location.get(peer_id)?.clone();
-        let epoch = Self::realm_epoch_locked(&guard, &loc.0);
-        let room = guard.rooms.get_mut(&loc)?;
-        let avatar = room.players.get(peer_id)?.clone();
+        let mut r = room.write();
+        let avatar = r.players.get(peer_id)?.clone();
         let ev = WorldBroadcastEvent::WorldChat {
             peer_id: avatar.peer_id.clone(),
             sender_nick: avatar.nickname.clone(),
             message: clean.clone(),
-            realm_id: room.realm_id.clone(),
-            world_slug: room.world_slug.clone(),
-            channel_id: room.channel_id.clone(),
+            realm_id: r.realm_id.clone(),
+            world_slug: r.world_slug.clone(),
+            channel_id: r.channel_id.clone(),
             created_at: Utc::now().to_rfc3339(),
         };
-        room.emit(epoch, ev, true);
+        r.emit(ev, true);
         Some((avatar, clean))
     }
 
-    /// Sends a private whisper scoped strictly to `(from_peer_id, to_peer_id)` within the same
-    /// realm & room (`ADR-0008`: NEVER stored in the room-wide replay ring).
+    pub fn broadcast_chat(
+        &self,
+        peer_id: &str,
+        message: &str,
+    ) -> Option<(WorldAvatarState, String)> {
+        let room = self.dir.read().peer_room.get(peer_id)?.1.clone();
+        self.broadcast_chat_in_room(&room, peer_id, message)
+    }
+
+    /// Sends a private whisper strictly scoped to the same realm & room (`ADR-0008`).
+    /// Cross-realm whisper attempts are explicitly denied & recorded in the attribution log.
     pub fn send_whisper(
         &self,
         from_peer_id: &str,
@@ -685,81 +984,165 @@ impl WorldInstanceHub {
         if clean.is_empty() || from_peer_id == to_peer_id {
             return None;
         }
-        let mut guard = self.inner.write();
-        let loc = guard.peer_location.get(from_peer_id)?.clone();
-        let target_loc = guard.peer_location.get(to_peer_id)?;
-        // Enforce strict same-realm & same-room target resolution
-        if target_loc != &loc {
+        let (from_key, from_room, target_key) = {
+            let d = self.dir.read();
+            let (fk, fr) = d.peer_room.get(from_peer_id)?;
+            let tk = d.peer_room.get(to_peer_id).map(|(k, _)| k.clone());
+            (fk.clone(), Arc::clone(fr), tk)
+        };
+        let tk = target_key?;
+        if tk.0 != from_key.0 {
+            self.counters
+                .cross_realm_violations_denied
+                .fetch_add(1, Ordering::Relaxed);
+            self.dir.write().record_attribution(
+                &from_key.0,
+                Some(from_peer_id.to_string()),
+                SyncBoundaryFaultKind::CrossRealmWhisperDenied,
+                format!(
+                    "denied whisper from realm '{}' to realm '{}'",
+                    from_key.0, tk.0
+                ),
+            );
             return None;
         }
-        let epoch = Self::realm_epoch_locked(&guard, &loc.0);
-        let room = guard.rooms.get_mut(&loc)?;
-        let sender = room.players.get(from_peer_id)?.clone();
+        if tk != from_key {
+            return None;
+        }
+        let mut r = from_room.write();
+        let sender = r.players.get(from_peer_id)?.clone();
         let ev = WorldBroadcastEvent::WorldWhisper {
             from_peer_id: sender.peer_id.clone(),
             from_nick: sender.nickname.clone(),
             to_peer_id: to_peer_id.to_string(),
             message: clean.clone(),
-            realm_id: room.realm_id.clone(),
-            world_slug: room.world_slug.clone(),
+            realm_id: r.realm_id.clone(),
+            world_slug: r.world_slug.clone(),
             created_at: Utc::now().to_rfc3339(),
         };
-        // record_in_replay = false so private whispers never leak via room replay!
-        room.emit(epoch, ev, false);
+        // NEVER persisted in room-wide replay ring so private whispers cannot leak during replay!
+        r.emit(ev, false);
         self.counters
             .whispers_delivered
             .fetch_add(1, Ordering::Relaxed);
         Some(clean)
     }
 
-    /// Returns a fresh authoritative room snapshot for `peer_id` (used to recover after `Lagged`).
-    pub fn snapshot_for_peer(&self, peer_id: &str) -> Option<PeerRoomSnapshot> {
-        let guard = self.inner.read();
-        let loc = guard.peer_location.get(peer_id)?;
-        let epoch = Self::realm_epoch_locked(&guard, &loc.0);
-        let room = guard.rooms.get(loc)?;
-        Some(PeerRoomSnapshot {
-            realm_id: room.realm_id.clone(),
-            world_slug: room.world_slug.clone(),
-            channel_id: room.channel_id.clone(),
-            generation_epoch: epoch,
-            room_seq: room.next_seq,
-            players: room.players.values().cloned().collect(),
-        })
+    pub fn snapshot_for_room(&self, room: &RoomHandle) -> PeerRoomSnapshot {
+        let r = room.read();
+        PeerRoomSnapshot {
+            realm_id: r.realm_id.clone(),
+            world_slug: r.world_slug.clone(),
+            channel_id: r.channel_id.clone(),
+            generation_epoch: r.generation_epoch,
+            room_seq: r.next_seq,
+            players: r.players.values().cloned().collect(),
+        }
     }
 
     pub fn leave(&self, peer_id: &str) {
-        let mut guard = self.inner.write();
-        Self::leave_locked(&mut guard, peer_id);
+        let detached = {
+            let mut d = self.dir.write();
+            Self::detach_peer_locked(&mut d, peer_id)
+        };
+        if let Some((key, room)) = detached {
+            Self::leave_room_and_prune(&self.dir, key, room, peer_id);
+        }
     }
 
-    /// Immediately removes all live town avatars belonging to `account_id` (e.g., on containment / revoke-all).
+    /// Immediately removes all live town avatars belonging to `account_id`.
     pub fn evict_account(&self, account_id: &str) -> usize {
-        let mut guard = self.inner.write();
-        let to_evict: Vec<String> = guard
+        let rooms: Vec<(RoomKey, RoomHandle)> = self
+            .dir
+            .read()
             .rooms
-            .values()
-            .flat_map(|r| r.players.values())
-            .filter(|a| a.account_id.as_deref() == Some(account_id))
-            .map(|a| a.peer_id.clone())
+            .iter()
+            .map(|(k, h)| (k.clone(), Arc::clone(h)))
             .collect();
+        let mut to_evict = Vec::new();
+        for (key, handle) in rooms {
+            let r = handle.read();
+            for av in r.players.values() {
+                if av.account_id.as_deref() == Some(account_id) {
+                    to_evict.push((av.peer_id.clone(), key.clone(), Arc::clone(&handle)));
+                }
+            }
+        }
         let count = to_evict.len();
-        for peer_id in to_evict {
-            Self::leave_locked(&mut guard, &peer_id);
+        if count > 0 {
+            let mut d = self.dir.write();
+            for (pid, _, _) in &to_evict {
+                Self::detach_peer_locked(&mut d, pid);
+            }
+        }
+        for (pid, key, handle) in to_evict {
+            Self::leave_room_and_prune(&self.dir, key, handle, &pid);
         }
         count
     }
 
-    pub fn record_slow_consumer_drop(&self) {
+    pub fn record_slow_consumer_drop(&self, realm_id: &str, peer_id: &str) {
         self.counters
             .slow_consumers_dropped
             .fetch_add(1, Ordering::Relaxed);
+        self.dir.write().record_attribution(
+            realm_id,
+            Some(peer_id.to_string()),
+            SyncBoundaryFaultKind::SlowConsumerEvicted,
+            "exceeded 16 consecutive outbound backpressure strikes",
+        );
     }
 
-    pub fn record_inbound_throttle(&self) {
-        self.counters
+    pub fn record_inbound_throttle(&self, realm_id: &str, peer_id: &str) {
+        let prev = self
+            .counters
             .inbound_throttled_total
             .fetch_add(1, Ordering::Relaxed);
+        // Sample attribution every 1st or 16th throttle hit to avoid flooding the audit ring
+        if prev == 0 || (prev + 1).is_multiple_of(16) {
+            self.dir.write().record_attribution(
+                realm_id,
+                Some(peer_id.to_string()),
+                SyncBoundaryFaultKind::InboundFloodThrottled,
+                "per-socket inbound rate limit exceeded",
+            );
+        }
+    }
+
+    pub fn record_oversized_frame(&self, realm_id: &str, peer_id: &str, bytes: usize) {
+        self.counters
+            .oversized_frames_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        self.dir.write().record_attribution(
+            realm_id,
+            Some(peer_id.to_string()),
+            SyncBoundaryFaultKind::OversizedFrameRejected,
+            format!("rejected inbound WS frame ({bytes} bytes > 8192 limit)"),
+        );
+    }
+
+    pub fn record_hello_timeout(&self, realm_id: &str, peer_id: &str) {
+        self.counters
+            .hello_timeouts_evicted
+            .fetch_add(1, Ordering::Relaxed);
+        self.dir.write().record_attribution(
+            realm_id,
+            Some(peer_id.to_string()),
+            SyncBoundaryFaultKind::HelloHandshakeTimeout,
+            "socket did not complete Hello handshake within deadline",
+        );
+    }
+
+    pub fn record_zombie_timeout(&self, realm_id: &str, peer_id: &str) {
+        self.counters
+            .zombie_timeouts_evicted
+            .fetch_add(1, Ordering::Relaxed);
+        self.dir.write().record_attribution(
+            realm_id,
+            Some(peer_id.to_string()),
+            SyncBoundaryFaultKind::HeartbeatZombieEvicted,
+            "half-open client failed heartbeat liveness window",
+        );
     }
 
     pub fn record_gap_signaled(&self) {
@@ -774,31 +1157,30 @@ impl WorldInstanceHub {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(sanitize_realm_id);
-        let guard = self.inner.read();
+        let rooms: Vec<RoomHandle> = self.dir.read().rooms.values().cloned().collect();
         let mut total = 0usize;
-        let mut list: Vec<WorldInstanceSummary> = guard
-            .rooms
-            .values()
-            .filter(|r| !r.players.is_empty())
-            .filter(|r| {
-                clean_filter
-                    .as_deref()
-                    .map(|rf| r.realm_id == rf)
-                    .unwrap_or(true)
-            })
-            .map(|r| {
-                total += r.players.len();
-                WorldInstanceSummary {
-                    realm_id: r.realm_id.clone(),
-                    world_slug: r.world_slug.clone(),
-                    channel_id: r.channel_id.clone(),
-                    player_count: r.players.len(),
-                    capacity: MAX_PLAYERS_PER_CHANNEL,
-                    generation_epoch: Self::realm_epoch_locked(&guard, &r.realm_id),
-                    room_seq: r.next_seq,
+        let mut list = Vec::new();
+        for handle in rooms {
+            let r = handle.read();
+            if r.players.is_empty() {
+                continue;
+            }
+            if let Some(ref rf) = clean_filter {
+                if &r.realm_id != rf {
+                    continue;
                 }
-            })
-            .collect();
+            }
+            total += r.players.len();
+            list.push(WorldInstanceSummary {
+                realm_id: r.realm_id.clone(),
+                world_slug: r.world_slug.clone(),
+                channel_id: r.channel_id.clone(),
+                player_count: r.players.len(),
+                capacity: MAX_PLAYERS_PER_CHANNEL,
+                generation_epoch: r.generation_epoch,
+                room_seq: r.next_seq,
+            });
+        }
         list.sort_by(|a, b| {
             a.realm_id
                 .cmp(&b.realm_id)
@@ -813,28 +1195,31 @@ impl WorldInstanceHub {
     }
 
     pub fn total_online(&self) -> usize {
-        self.inner
+        self.dir
             .read()
             .rooms
             .values()
-            .map(|r| r.players.len())
+            .map(|h| h.read().players.len())
             .sum()
     }
 
     pub fn telemetry(&self) -> WorldSyncTelemetry {
-        let guard = self.inner.read();
-        let total_online: usize = guard.rooms.values().map(|r| r.players.len()).sum();
-        let active_rooms = guard
-            .rooms
-            .values()
-            .filter(|r| !r.players.is_empty())
-            .count();
-        let active_realms = guard
+        let d = self.dir.read();
+        let mut total_online = 0usize;
+        let mut active_rooms = 0usize;
+        for handle in d.rooms.values() {
+            let count = handle.read().players.len();
+            if count > 0 {
+                active_rooms += 1;
+                total_online += count;
+            }
+        }
+        let active_realms = d
             .realms
             .values()
             .filter(|r| r.status == RealmStatus::Active)
             .count();
-        let quarantined_realms = guard
+        let quarantined_realms = d
             .realms
             .values()
             .filter(|r| r.status == RealmStatus::Quarantined)
@@ -849,10 +1234,28 @@ impl WorldInstanceHub {
             replays_served: self.counters.replays_served.load(Ordering::Relaxed),
             gaps_signaled: self.counters.gaps_signaled.load(Ordering::Relaxed),
             whispers_delivered: self.counters.whispers_delivered.load(Ordering::Relaxed),
+            cross_realm_violations_denied: self
+                .counters
+                .cross_realm_violations_denied
+                .load(Ordering::Relaxed),
+            quota_rejections_total: self.counters.quota_rejections_total.load(Ordering::Relaxed),
             slow_consumers_dropped: self.counters.slow_consumers_dropped.load(Ordering::Relaxed),
             inbound_throttled_total: self
                 .counters
                 .inbound_throttled_total
+                .load(Ordering::Relaxed),
+            oversized_frames_rejected: self
+                .counters
+                .oversized_frames_rejected
+                .load(Ordering::Relaxed),
+            hello_timeouts_evicted: self.counters.hello_timeouts_evicted.load(Ordering::Relaxed),
+            zombie_timeouts_evicted: self
+                .counters
+                .zombie_timeouts_evicted
+                .load(Ordering::Relaxed),
+            duplicate_peers_superseded: self
+                .counters
+                .duplicate_peers_superseded
                 .load(Ordering::Relaxed),
             aoi_deltas_filtered: self.counters.aoi_deltas_filtered.load(Ordering::Relaxed),
         }

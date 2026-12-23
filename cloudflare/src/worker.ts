@@ -23,7 +23,7 @@ export {
 export type { Env };
 
 const RE_SAFE_HOST = /^[A-Za-z0-9.\-:[\]]{1,253}$/;
-const RE_INTERNAL_STREAM = /^\/internal\/stream\/([^/]+)\/(publish|publish-batch|stats)$/;
+const RE_INTERNAL_STREAM = /^\/internal\/stream\/([^/]+)\/(publish|publish-batch|quarantine|stats)$/;
 const RE_INTERNAL_COORD = /^\/internal\/coordination\/([^/]+)(\/.*)$/;
 const MAX_MUTATION_BODY_BYTES = 65_536;
 
@@ -472,17 +472,20 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     }
   }
 
-  // Edge rate limiting on auth, cashshop & gacha settlement endpoints
+  // Edge rate limiting on auth, settlement & WebSocket world-instance upgrade storms
   if (
     url.pathname === "/v1/auth/login" ||
     url.pathname === "/v1/auth/register" ||
     url.pathname === "/v1/cashshop/purchase" ||
-    url.pathname === "/v1/economy/wish"
+    url.pathname === "/v1/economy/wish" ||
+    url.pathname.startsWith("/v1/world/ws/")
   ) {
     const ip = request.headers.get("cf-connecting-ip") ?? "127.0.0.1";
+    const isWorldUpgrade = url.pathname.startsWith("/v1/world/ws/");
+    const bucketPath = isWorldUpgrade ? "/v1/world/ws" : url.pathname;
     const limit =
       url.pathname === "/v1/cashshop/purchase" || url.pathname === "/v1/economy/wish" ? 25 : 30;
-    const rl = await checkEdgeRateLimit(env, `edge:${url.pathname}:${ip}`, limit, 60_000);
+    const rl = await checkEdgeRateLimit(env, `edge:${bucketPath}:${ip}`, limit, 60_000);
     if (!rl.allowed) {
       return new Response(
         JSON.stringify({ ok: false, error: { code: "rate_limited", message: "Too many requests" } }),

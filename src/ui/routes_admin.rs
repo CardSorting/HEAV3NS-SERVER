@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::core::lifecycle_gate::OperationalMode;
-use crate::core::world_instance::RealmStatus;
+use crate::core::world_instance::{RealmResourceQuota, RealmStatus};
 use crate::core::HeavensGameFabric;
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::types::AccountStatus;
@@ -55,6 +55,12 @@ pub struct DlqReplayPayload {
 pub struct RealmQuarantinePayload {
     pub status: RealmStatus,
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RealmQuotaPayload {
+    pub max_players: usize,
+    pub max_rooms: usize,
 }
 
 pub async fn security_telemetry(
@@ -421,5 +427,43 @@ pub async fn set_realm_quarantine(
                 "evicted_peers": 0,
             }))
         }
+    }
+}
+
+/// Multi-tenant Realm Telemetry & Boundary Fault Attribution (`GET /v1/admin/realms/telemetry`).
+pub async fn realms_telemetry(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    json_ok(json!({
+        "ok": true,
+        "telemetry": fabric.world_hub().telemetry(),
+        "realms": fabric.world_hub().realm_telemetry(),
+        "attribution_events": fabric.world_hub().attribution_events(100),
+    }))
+}
+
+/// Per-realm Resource Quota configuration (`PUT /v1/admin/realms/:realm_id/quota`, `ADR-0009`).
+pub async fn set_realm_quota(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    Path(realm_id): Path<String>,
+    Json(req): Json<RealmQuotaPayload>,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    match fabric.world_hub().set_realm_quota(
+        &realm_id,
+        RealmResourceQuota {
+            max_players: req.max_players,
+            max_rooms: req.max_rooms,
+        },
+    ) {
+        Ok(realm) => json_ok(json!({ "ok": true, "realm": realm })),
+        Err(e) => error_response(e),
     }
 }

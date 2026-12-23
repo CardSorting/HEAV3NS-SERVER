@@ -1,8 +1,15 @@
 // [LAYER: INFRASTRUCTURE]
 // GameStreamHubDO: Cloudflare Durable Object for multi-tenant live SSE & WebSocket Hibernation
-// fanout with SQLite replay ring, O(1) realm_id tag filtering, slow-consumer 16-strike eviction,
-// /publish-batch dual SSE+WS delivery, and coalesced alarms (mirroring GALXAI StreamHubDO).
+// fanout with SQLite replay ring, O(1) realm_id tag filtering, 256-subscriber caps,
+// per-realm /quarantine eviction, 16-strike slow-consumer backpressure drops, abort cleanup,
+// amortized ring pruning, /publish-batch dual SSE+WS delivery, and coalesced alarms
+// (full parity + extensions over GALXAI StreamHubDO).
 import type { Env } from "./shared";
+
+const MAX_SSE_SUBSCRIBERS = 256;
+const MAX_WS_SUBSCRIBERS = 256;
+const MAX_PUBLISH_BYTES = 262_144;
+const MAX_BATCH_BYTES = 524_288;
 
 function normalizeRealmTag(raw: string | null | undefined): string {
   const cleaned = String(raw ?? "")
@@ -32,6 +39,7 @@ export class GameStreamHubDO {
   private keepalivesSent = 0;
   private slowConsumersDropped = 0;
   private gapsSignaled = 0;
+  private realmsQuarantined = 0;
 
   constructor(state: DurableObjectState, _env: Env) {
     this.state = state;
@@ -106,7 +114,11 @@ export class GameStreamHubDO {
       try {
         ws.send(payload);
       } catch {
-        // closed peer
+        try {
+          ws.close(1011, "send_failed");
+        } catch {
+          // socket already closed
+        }
       }
     }
   }
@@ -123,17 +135,75 @@ export class GameStreamHubDO {
         keepalives_sent: this.keepalivesSent,
         slow_consumers_dropped: this.slowConsumersDropped,
         gaps_signaled: this.gapsSignaled,
+        realms_quarantined: this.realmsQuarantined,
+        alarm_armed: this.nextAlarmAtMs > Date.now(),
+        next_alarm_at_ms: this.nextAlarmAtMs,
       });
     }
+
+    // Per-realm edge quarantine eviction (`ADR-0009`): terminates ONLY targeted realm's WS + SSE streams
+    if (request.method === "POST" && url.pathname.endsWith("/quarantine")) {
+      const body = (await request.json().catch(() => null)) as {
+        realm_id?: string;
+        reason?: string;
+      } | null;
+      const targetRealm = normalizeRealmTag(body?.realm_id);
+      if (targetRealm === "*") {
+        return Response.json({ ok: false, error: "explicit realm_id required" }, { status: 400 });
+      }
+      const reason = String(body?.reason ?? "realm_quarantined").slice(0, 120);
+      let evictedWs = 0;
+      for (const ws of this.state.getWebSockets(`realm:${targetRealm}`)) {
+        evictedWs += 1;
+        try {
+          ws.close(4001, `realm_quarantined:${reason}`);
+        } catch {
+          // already closed
+        }
+      }
+      let evictedSse = 0;
+      const notice = this.encoder.encode(
+        `event: realm.quarantined\ndata: ${JSON.stringify({ realm_id: targetRealm, reason })}\n\n`
+      );
+      for (const ctrl of Array.from(this.sseSubscribers)) {
+        if (this.sseSubscriberRealm.get(ctrl) === targetRealm) {
+          evictedSse += 1;
+          this.sseSubscribers.delete(ctrl);
+          try {
+            ctrl.enqueue(notice);
+            ctrl.close();
+          } catch {
+            // already closed
+          }
+        }
+      }
+      this.realmsQuarantined += 1;
+      return Response.json({
+        ok: true,
+        realm_id: targetRealm,
+        evicted_ws: evictedWs,
+        evicted_sse: evictedSse,
+      });
+    }
+
     if (request.method === "POST" && url.pathname.endsWith("/publish-batch")) {
-      const raw = await request.text();
-      if (this.encoder.encode(raw).byteLength > 524_288) {
+      const contentLen = Number(request.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLen) && contentLen > MAX_BATCH_BYTES) {
         return Response.json({ ok: false, error: "payload too large" }, { status: 413 });
       }
-      const parsed = JSON.parse(raw || "{}") as {
+      const raw = await request.text();
+      if (this.encoder.encode(raw).byteLength > MAX_BATCH_BYTES) {
+        return Response.json({ ok: false, error: "payload too large" }, { status: 413 });
+      }
+      let parsed: {
         realm_id?: string;
         events?: Array<{ event?: string; data?: unknown; realm_id?: string }>;
       };
+      try {
+        parsed = JSON.parse(raw || "{}");
+      } catch {
+        return Response.json({ ok: false, error: "invalid json" }, { status: 400 });
+      }
       if (!Array.isArray(parsed.events) || parsed.events.length === 0 || parsed.events.length > 64) {
         return Response.json({ ok: false, error: "events must be 1..64 items" }, { status: 400 });
       }
@@ -207,12 +277,22 @@ export class GameStreamHubDO {
       this.armCoalescedAlarm(nowMs);
       return Response.json({ ok: true, count, last_id: lastId });
     }
+
     if (request.method === "POST" && url.pathname.endsWith("/publish")) {
-      const body = (await request.json().catch(() => null)) as {
-        event?: string;
-        data?: unknown;
-        realm_id?: string;
-      } | null;
+      const contentLen = Number(request.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLen) && contentLen > MAX_PUBLISH_BYTES) {
+        return Response.json({ ok: false, error: "payload too large" }, { status: 413 });
+      }
+      const raw = await request.text();
+      if (this.encoder.encode(raw).byteLength > MAX_PUBLISH_BYTES) {
+        return Response.json({ ok: false, error: "payload too large" }, { status: 413 });
+      }
+      let body: { event?: string; data?: unknown; realm_id?: string } | null = null;
+      try {
+        body = JSON.parse(raw) as { event?: string; data?: unknown; realm_id?: string };
+      } catch {
+        return Response.json({ ok: false, error: "invalid json" }, { status: 400 });
+      }
       if (!body || typeof body.event !== "string") {
         return Response.json({ ok: false, error: "event required" }, { status: 400 });
       }
@@ -229,7 +309,8 @@ export class GameStreamHubDO {
           nowIso
         )
         .one();
-      if (inserted.id > 2000) {
+      // Amortized SQLite ring trim every 250 writes (exact GALXAI StreamHubDO pattern)
+      if (inserted.id > 2000 && inserted.id % 250 === 0) {
         this.state.storage.sql.exec(`DELETE FROM events WHERE id <= ?1`, inserted.id - 2000);
       }
       this.publishedEvents += 1;
@@ -249,7 +330,7 @@ export class GameStreamHubDO {
       return Response.json({ ok: true, id: inserted.id, realm_id: realmId });
     }
 
-    // Subscribe via WebSocket or SSE with Last-Event-ID replay & O(1) realm_id scoping
+    // Subscribe via WebSocket or SSE with Last-Event-ID replay, subscriber caps & O(1) realm_id scoping
     const subRealm = normalizeRealmTag(url.searchParams.get("realm_id"));
     const sinceId = Number(
       url.searchParams.get("last_event_id") ?? request.headers.get("last-event-id") ?? "0"
@@ -288,6 +369,9 @@ export class GameStreamHubDO {
             .toArray();
 
     if ((request.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
+      if (this.state.getWebSockets().length >= MAX_WS_SUBSCRIBERS) {
+        return new Response("too many active stream subscribers", { status: 503 });
+      }
       const pair = new WebSocketPair();
       const client = pair[0];
       const server = pair[1];
@@ -318,6 +402,10 @@ export class GameStreamHubDO {
       });
     }
 
+    if (this.sseSubscribers.size >= MAX_SSE_SUBSCRIBERS) {
+      return new Response("too many active stream subscribers", { status: 503 });
+    }
+
     let attachedCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
     const stream = new ReadableStream<Uint8Array>({
       start: (ctrl) => {
@@ -328,20 +416,51 @@ export class GameStreamHubDO {
         if (hasGap) {
           ctrl.enqueue(
             this.encoder.encode(
-              `event: stream.gap\ndata: ${JSON.stringify({ requested_after: validSince, oldest_available: minRow?.min_id, realm_id: subRealm })}\n\n`
+              `event: stream.gap\ndata: ${JSON.stringify({
+                requested_after: validSince,
+                oldest_available: minRow?.min_id,
+                realm_id: subRealm,
+              })}\n\n`
             )
           );
         }
+        // Batched 64-row SSE replay enqueueing (exact GALXAI StreamHubDO parity)
+        let buf = "";
+        let buffered = 0;
         for (const row of replay) {
-          ctrl.enqueue(
-            this.encoder.encode(`id: ${row.id}\nevent: ${row.event}\ndata: ${row.data}\n\n`)
-          );
+          buf += `id: ${row.id}\nevent: ${row.event}\ndata: ${row.data}\n\n`;
+          buffered += 1;
+          if (buffered >= 64) {
+            ctrl.enqueue(this.encoder.encode(buf));
+            buf = "";
+            buffered = 0;
+          }
+        }
+        if (buf.length > 0) {
+          ctrl.enqueue(this.encoder.encode(buf));
         }
       },
       cancel: () => {
-        if (attachedCtrl) this.sseSubscribers.delete(attachedCtrl);
+        if (attachedCtrl) {
+          this.sseSubscribers.delete(attachedCtrl);
+          attachedCtrl = null;
+        }
       },
     });
+    // Immediate cleanup when the HTTP client aborts the SSE request (prevents controller leak)
+    if (attachedCtrl && request.signal) {
+      request.signal.addEventListener("abort", () => {
+        if (attachedCtrl) {
+          this.sseSubscribers.delete(attachedCtrl);
+          try {
+            attachedCtrl.close();
+          } catch {
+            // already closed
+          }
+          attachedCtrl = null;
+        }
+      });
+    }
     return new Response(stream, {
       headers: {
         "content-type": "text/event-stream; charset=utf-8",
@@ -370,9 +489,9 @@ export class GameStreamHubDO {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(ws: WebSocket, code = 1000, reason = ""): Promise<void> {
     try {
-      ws.close();
+      ws.close(code, reason);
     } catch {
       // ignore
     }
@@ -380,11 +499,13 @@ export class GameStreamHubDO {
 
   async alarm(): Promise<void> {
     this.nextAlarmAtMs = 0;
-    if (this.sseSubscribers.size > 0) {
-      this.fanoutSseFrame(this.encoder.encode(": keepalive\n\n"), "*");
-      this.keepalivesSent += 1;
+    if (this.sseSubscribers.size > 0 || this.state.getWebSockets().length > 0) {
+      if (this.sseSubscribers.size > 0) {
+        this.fanoutSseFrame(this.encoder.encode(": keepalive\n\n"), "*");
+        this.keepalivesSent += 1;
+      }
       this.armCoalescedAlarm(Date.now());
-    } else if (this.state.getWebSockets().length === 0) {
+    } else {
       this.state.storage.sql.exec(`DELETE FROM events`);
     }
   }

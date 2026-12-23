@@ -2,15 +2,17 @@
 //! Multi-Tenant Live Shared-World & Town Multiplayer WebSocket (`WS /v1/world/ws/:world_slug`)
 //! and World Instance Population Directory (`GET /v1/worlds/instances`).
 //!
-//! Streaming & Tenant Hardening (`ADR-0008`, `ADR-0009`, `ADR-0014`, `REPORT-043`):
-//! - Bounded per-socket outbound MPSC queue (`cap = 64`) + dedicated writer task; stalled peers
-//!   never block room fanout and are cleanly evicted at `16` backpressure strikes (`CloseFrame 4008`).
-//! - 20 Hz coalesced `world_delta_batch` with spatial AOI + guild visibility filtering.
-//! - Monotonic `seq` replay (`resume_from_seq`) & explicit `stream_gap` + authoritative snapshot
-//!   self-healing on ring eviction or `broadcast::RecvError::Lagged(n)`.
-//! - O(1) private whisper isolation (`world_whisper`) & instant `CloseFrame 4001` eviction on
-//!   account containment or per-realm quarantine (`ADR-0009`).
-//! - Per-socket inbound token-bucket throttling (25 moves/s, 5 chats/3s).
+//! Zenith Streaming & Tenant Hardening (`ADR-0007`, GALXAI `ADR-0008`/`ADR-0009`/`ADR-0014`/`REPORT-043`):
+//! - Per-room lock-isolated hot path via cached `RoomHandle` (zero global lock on move/chat/AOI).
+//! - Hard `8 KiB` inbound frame cap (`CloseFrame 1009`), `10s` pre-Hello handshake timeout
+//!   (`CloseFrame 4002`), and server-initiated `20s` Ping / `45s` zombie eviction (`CloseFrame 4009`).
+//! - Bounded `64`-frame outbound MPSC queue + dedicated writer task with `16`-strike slow-consumer
+//!   eviction (`CloseFrame 4008`) and priority `oneshot<CloseFrame>` termination.
+//! - Zero-rewind seamless resume (`resume_from_seq` replays missed event-log frames without rewinding
+//!   positions behind the newer authoritative snapshot) + monotonic `last_sent_seq` deduplication +
+//!   explicit `stream_gap` self-healing + on-demand `sync_request` reconciliation.
+//! - Instant `CloseFrame 4001` eviction on account containment, per-realm quarantine, or duplicate
+//!   authenticated account reconnect (`PeerSuperseded`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +28,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::core::world_instance::{
-    sanitize_realm_id, sanitize_world_slug, SequencedWorldEvent, WorldAvatarState,
+    sanitize_realm_id, sanitize_world_slug, RoomHandle, SequencedWorldEvent, WorldAvatarState,
     WorldBroadcastEvent, WorldInstanceHub, WorldReplayOutcome, DEFAULT_REALM_ID,
 };
 use crate::core::HeavensGameFabric;
@@ -35,8 +37,13 @@ use crate::ui::http_helpers::json_ok;
 
 const OUTBOUND_QUEUE_CAP: usize = 64;
 const MAX_BACKPRESSURE_STRIKES: u32 = 16;
+const MAX_WORLD_WS_FRAME_BYTES: usize = 8_192;
 const MOVE_LIMIT_PER_SEC: u32 = 25;
 const CHAT_LIMIT_PER_3SEC: u32 = 5;
+const SYNC_REQ_LIMIT_PER_5SEC: u32 = 2;
+const HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVER_PING_IDLE_THRESHOLD: Duration = Duration::from_secs(20);
+const ZOMBIE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Deserialize)]
 pub struct WorldWsQuery {
@@ -101,6 +108,7 @@ enum ClientWorldMessage {
         to_peer_id: String,
         message: String,
     },
+    SyncRequest {},
     Ping {
         ts: Option<i64>,
     },
@@ -192,6 +200,8 @@ fn enqueue_message(
     out_tx: &mpsc::Sender<Message>,
     strikes: &mut u32,
     hub: &WorldInstanceHub,
+    realm_id: &str,
+    peer_id: &str,
     msg: Message,
 ) -> EnqueueStatus {
     match out_tx.try_send(msg) {
@@ -202,7 +212,7 @@ fn enqueue_message(
         Err(mpsc::error::TrySendError::Full(_)) => {
             *strikes += 1;
             if *strikes >= MAX_BACKPRESSURE_STRIKES {
-                hub.record_slow_consumer_drop();
+                hub.record_slow_consumer_drop(realm_id, peer_id);
                 EnqueueStatus::EvictSlowConsumer
             } else {
                 EnqueueStatus::DroppedSlowWarning
@@ -216,13 +226,23 @@ fn enqueue_json(
     out_tx: &mpsc::Sender<Message>,
     strikes: &mut u32,
     hub: &WorldInstanceHub,
+    realm_id: &str,
+    peer_id: &str,
     val: Value,
 ) -> EnqueueStatus {
-    enqueue_message(out_tx, strikes, hub, Message::Text(val.to_string()))
+    enqueue_message(
+        out_tx,
+        strikes,
+        hub,
+        realm_id,
+        peer_id,
+        Message::Text(val.to_string()),
+    )
 }
 
 fn format_sequenced_event_for_peer(
     hub: &WorldInstanceHub,
+    room: &RoomHandle,
     peer_id: &str,
     env: &SequencedWorldEvent,
 ) -> Option<Value> {
@@ -234,7 +254,7 @@ fn format_sequenced_event_for_peer(
             return None
         }
         WorldBroadcastEvent::WorldDeltaBatch { server_ms, deltas } => {
-            let filtered = hub.filter_batch_for_peer(peer_id, deltas);
+            let filtered = hub.filter_batch_for_peer_in_room(room, peer_id, deltas);
             if filtered.is_empty() {
                 return None;
             }
@@ -255,7 +275,8 @@ fn format_sequenced_event_for_peer(
             }
             serde_json::to_value(&env.event).ok()?
         }
-        WorldBroadcastEvent::RealmQuarantined { .. } => return None,
+        WorldBroadcastEvent::RealmQuarantined { .. }
+        | WorldBroadcastEvent::PeerSuperseded { .. } => return None,
         _ => serde_json::to_value(&env.event).ok()?,
     };
     if let Some(obj) = val.as_object_mut() {
@@ -279,7 +300,7 @@ async fn handle_world_socket(
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAP);
     let (close_tx, mut close_rx) = oneshot::channel::<CloseFrame<'static>>();
 
-    // Dedicated outbound writer task so slow consumers NEVER block broadcast/select loops.
+    // Dedicated outbound writer task so stalled consumers NEVER block broadcast/select loops.
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -303,12 +324,23 @@ async fn handle_world_socket(
     let (tunnel_id, mut cancel_rx) = fabric.session_bridge().register_knc_tunnel();
     let peer_id = format!("peer_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
+    let connected_at = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut last_server_ping = Instant::now();
+    let mut hello_completed = false;
+    let mut active_realm = initial_realm.clone();
     let mut current_avatar: Option<WorldAvatarState> = None;
+    let mut current_room: Option<RoomHandle> = None;
     let mut room_rx: Option<broadcast::Receiver<SequencedWorldEvent>> = None;
+    let mut last_sent_seq: u64 = 0;
     let mut backpressure_strikes: u32 = 0;
     let mut move_limiter = RateWindow::new(Duration::from_secs(1), MOVE_LIMIT_PER_SEC);
     let mut chat_limiter = RateWindow::new(Duration::from_secs(3), CHAT_LIMIT_PER_3SEC);
+    let mut sync_req_limiter = RateWindow::new(Duration::from_secs(5), SYNC_REQ_LIMIT_PER_5SEC);
     let mut close_tx_opt = Some(close_tx);
+
+    let mut liveness_interval = tokio::time::interval(Duration::from_secs(2));
+    liveness_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let send_terminal_close = |close_slot: &mut Option<oneshot::Sender<CloseFrame<'static>>>,
                                code: u16,
@@ -336,6 +368,33 @@ async fn handle_world_socket(
 
     loop {
         tokio::select! {
+            _ = liveness_interval.tick() => {
+                if !hello_completed && connected_at.elapsed() >= HELLO_HANDSHAKE_TIMEOUT {
+                    fabric.world_hub().record_hello_timeout(&active_realm, &peer_id);
+                    send_terminal_close(&mut close_tx_opt, 4002, "hello_timeout".to_string());
+                    break;
+                }
+                if hello_completed {
+                    if last_activity.elapsed() >= ZOMBIE_IDLE_TIMEOUT {
+                        fabric.world_hub().record_zombie_timeout(&active_realm, &peer_id);
+                        send_terminal_close(&mut close_tx_opt, 4009, "heartbeat_timeout".to_string());
+                        break;
+                    }
+                    if last_activity.elapsed() >= SERVER_PING_IDLE_THRESHOLD
+                        && last_server_ping.elapsed() >= SERVER_PING_IDLE_THRESHOLD
+                    {
+                        last_server_ping = Instant::now();
+                        let _ = enqueue_message(
+                            &out_tx,
+                            &mut backpressure_strikes,
+                            fabric.world_hub(),
+                            &active_realm,
+                            &peer_id,
+                            Message::Ping(b"hb".to_vec()),
+                        );
+                    }
+                }
+            }
             changed = cancel_rx.changed() => {
                 if changed.is_ok() {
                     let reason_opt = cancel_rx.borrow().clone();
@@ -355,33 +414,66 @@ async fn handle_world_socket(
             } => {
                 match maybe_room_ev {
                     Some(Ok(env)) => {
-                        if let WorldBroadcastEvent::RealmQuarantined { reason, .. } = &env.event {
-                            send_terminal_close(
-                                &mut close_tx_opt,
-                                4001,
-                                format!("realm_quarantined:{reason}"),
-                            );
-                            break;
-                        }
-                        if let Some(val) = format_sequenced_event_for_peer(fabric.world_hub(), &peer_id, &env) {
-                            match enqueue_json(&out_tx, &mut backpressure_strikes, fabric.world_hub(), val) {
-                                EnqueueStatus::EvictSlowConsumer => {
-                                    send_terminal_close(
-                                        &mut close_tx_opt,
-                                        4008,
-                                        "slow_consumer_evicted".to_string(),
-                                    );
+                        match &env.event {
+                            WorldBroadcastEvent::RealmQuarantined { reason, .. } => {
+                                send_terminal_close(
+                                    &mut close_tx_opt,
+                                    4001,
+                                    format!("realm_quarantined:{reason}"),
+                                );
+                                break;
+                            }
+                            WorldBroadcastEvent::PeerSuperseded { superseded_peer_id, reason } => {
+                                if superseded_peer_id == &peer_id {
+                                    send_terminal_close(&mut close_tx_opt, 4001, reason.clone());
                                     break;
                                 }
-                                EnqueueStatus::Closed => break,
-                                EnqueueStatus::Sent | EnqueueStatus::DroppedSlowWarning => {}
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        // Monotonic seq deduplication: never re-deliver events already covered by snapshot/replay
+                        if env.seq <= last_sent_seq {
+                            continue;
+                        }
+                        if let Some(ref room) = current_room {
+                            if let Some(val) = format_sequenced_event_for_peer(
+                                fabric.world_hub(),
+                                room,
+                                &peer_id,
+                                &env,
+                            ) {
+                                last_sent_seq = env.seq;
+                                match enqueue_json(
+                                    &out_tx,
+                                    &mut backpressure_strikes,
+                                    fabric.world_hub(),
+                                    &active_realm,
+                                    &peer_id,
+                                    val,
+                                ) {
+                                    EnqueueStatus::EvictSlowConsumer => {
+                                        send_terminal_close(
+                                            &mut close_tx_opt,
+                                            4008,
+                                            "slow_consumer_evicted".to_string(),
+                                        );
+                                        break;
+                                    }
+                                    EnqueueStatus::Closed => break,
+                                    EnqueueStatus::Sent | EnqueueStatus::DroppedSlowWarning => {}
+                                }
+                            } else {
+                                last_sent_seq = env.seq;
                             }
                         }
                     }
                     Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                         // Explicit stream_gap + authoritative full snapshot self-healing (zero ghost drift!)
                         fabric.world_hub().record_gap_signaled();
-                        if let Some(snap) = fabric.world_hub().snapshot_for_peer(&peer_id) {
+                        if let Some(ref room) = current_room {
+                            let snap = fabric.world_hub().snapshot_for_room(room);
+                            last_sent_seq = snap.room_seq;
                             let gap_frame = json!({
                                 "type": "stream_gap",
                                 "reason": "consumer_lagged",
@@ -401,8 +493,22 @@ async fn handle_world_socket(
                                 "online_count": snap.players.len(),
                                 "players": snap.players,
                             });
-                            let s1 = enqueue_json(&out_tx, &mut backpressure_strikes, fabric.world_hub(), gap_frame);
-                            let s2 = enqueue_json(&out_tx, &mut backpressure_strikes, fabric.world_hub(), snap_frame);
+                            let s1 = enqueue_json(
+                                &out_tx,
+                                &mut backpressure_strikes,
+                                fabric.world_hub(),
+                                &active_realm,
+                                &peer_id,
+                                gap_frame,
+                            );
+                            let s2 = enqueue_json(
+                                &out_tx,
+                                &mut backpressure_strikes,
+                                fabric.world_hub(),
+                                &active_realm,
+                                &peer_id,
+                                snap_frame,
+                            );
                             if matches!(s1, EnqueueStatus::EvictSlowConsumer)
                                 || matches!(s2, EnqueueStatus::EvictSlowConsumer)
                             {
@@ -428,8 +534,20 @@ async fn handle_world_socket(
                 let Some(Ok(msg)) = maybe_msg else {
                     break;
                 };
+                last_activity = Instant::now();
                 match msg {
                     Message::Text(txt) => {
+                        if txt.len() > MAX_WORLD_WS_FRAME_BYTES {
+                            fabric
+                                .world_hub()
+                                .record_oversized_frame(&active_realm, &peer_id, txt.len());
+                            send_terminal_close(
+                                &mut close_tx_opt,
+                                1009,
+                                "frame_too_large".to_string(),
+                            );
+                            break;
+                        }
                         let Ok(cmd) = serde_json::from_str::<ClientWorldMessage>(&txt) else {
                             continue;
                         };
@@ -465,6 +583,7 @@ async fn handle_world_socket(
                                     .as_deref()
                                     .map(sanitize_realm_id)
                                     .unwrap_or_else(|| initial_realm.clone());
+                                active_realm = resolved_realm.clone();
                                 if let Some(ref aid) = acc_id {
                                     fabric.session_bridge().bind_knc_identity(
                                         &tunnel_id,
@@ -504,8 +623,8 @@ async fn handle_world_socket(
                                 let resume_seq = resume_from_seq.or(query_resume_seq);
                                 match fabric.world_hub().join_or_transfer(avatar, pref_ch, resume_seq) {
                                     Ok(joined) => {
+                                        hello_completed = true;
                                         sync_presence_mirror(&fabric, &joined.avatar);
-                                        // If resume_from_seq hit a ring gap, emit explicit stream_gap BEFORE snapshot
                                         if let WorldReplayOutcome::Gap {
                                             requested_after,
                                             oldest_available,
@@ -522,12 +641,27 @@ async fn handle_world_socket(
                                                 "generation_epoch": joined.generation_epoch,
                                             });
                                             if matches!(
-                                                enqueue_json(&out_tx, &mut backpressure_strikes, fabric.world_hub(), gap_val),
+                                                enqueue_json(
+                                                    &out_tx,
+                                                    &mut backpressure_strikes,
+                                                    fabric.world_hub(),
+                                                    &active_realm,
+                                                    &peer_id,
+                                                    gap_val,
+                                                ),
                                                 EnqueueStatus::Closed | EnqueueStatus::EvictSlowConsumer
                                             ) {
                                                 break;
                                             }
                                         }
+                                        let resumed_meta = match &joined.replay {
+                                            WorldReplayOutcome::Replayed {
+                                                requested_after,
+                                                events,
+                                                ..
+                                            } => Some((*requested_after, events.len())),
+                                            _ => None,
+                                        };
                                         let payload = json!({
                                             "type": "world_snapshot",
                                             "self_peer_id": joined.avatar.peer_id,
@@ -536,26 +670,51 @@ async fn handle_world_socket(
                                             "channel_id": joined.avatar.channel_id,
                                             "generation_epoch": joined.generation_epoch,
                                             "room_seq": joined.room_seq,
+                                            "resumed_from_seq": resumed_meta.map(|(a, _)| a),
                                             "online_count": joined.snapshot.len(),
                                             "players": joined.snapshot,
                                         });
+                                        let room_handle = joined.room;
                                         current_avatar = Some(joined.avatar);
+                                        current_room = Some(Arc::clone(&room_handle));
                                         room_rx = Some(joined.rx);
+                                        last_sent_seq = joined.room_seq;
                                         if matches!(
-                                            enqueue_json(&out_tx, &mut backpressure_strikes, fabric.world_hub(), payload),
+                                            enqueue_json(
+                                                &out_tx,
+                                                &mut backpressure_strikes,
+                                                fabric.world_hub(),
+                                                &active_realm,
+                                                &peer_id,
+                                                payload,
+                                            ),
                                             EnqueueStatus::Closed | EnqueueStatus::EvictSlowConsumer
                                         ) {
                                             break;
                                         }
+                                        // Zero-rewind replay: snapshot already contains authoritative positions at
+                                        // `joined.room_seq`, so replay ONLY append-only event-log frames (`WorldChat`)
+                                        // missed since `resume_from_seq` in strictly ascending seq order!
                                         if let WorldReplayOutcome::Replayed { events, .. } = joined.replay {
                                             for ev in events {
+                                                if !matches!(ev.event, WorldBroadcastEvent::WorldChat { .. }) {
+                                                    continue;
+                                                }
                                                 if let Some(val) = format_sequenced_event_for_peer(
                                                     fabric.world_hub(),
+                                                    &room_handle,
                                                     &peer_id,
                                                     &ev,
                                                 ) {
                                                     if matches!(
-                                                        enqueue_json(&out_tx, &mut backpressure_strikes, fabric.world_hub(), val),
+                                                        enqueue_json(
+                                                            &out_tx,
+                                                            &mut backpressure_strikes,
+                                                            fabric.world_hub(),
+                                                            &active_realm,
+                                                            &peer_id,
+                                                            val,
+                                                        ),
                                                         EnqueueStatus::Closed | EnqueueStatus::EvictSlowConsumer
                                                     ) {
                                                         break;
@@ -582,19 +741,24 @@ async fn handle_world_socket(
                                 pose_id,
                             } => {
                                 if !move_limiter.allow() {
-                                    fabric.world_hub().record_inbound_throttle();
+                                    fabric
+                                        .world_hub()
+                                        .record_inbound_throttle(&active_realm, &peer_id);
                                     continue;
                                 }
-                                if let Some(updated) = fabric.world_hub().update_movement(
-                                    &peer_id,
-                                    pos,
-                                    vel.unwrap_or([0.0, 0.0, 0.0]),
-                                    is_right.unwrap_or(true),
-                                    anim_state.unwrap_or_else(|| "wait".to_string()),
-                                    pose_id,
-                                ) {
-                                    sync_presence_mirror(&fabric, &updated);
-                                    current_avatar = Some(updated);
+                                if let Some(ref room) = current_room {
+                                    if let Some(updated) = fabric.world_hub().update_movement_in_room(
+                                        room,
+                                        &peer_id,
+                                        pos,
+                                        vel.unwrap_or([0.0, 0.0, 0.0]),
+                                        is_right.unwrap_or(true),
+                                        anim_state.unwrap_or_else(|| "wait".to_string()),
+                                        pose_id,
+                                    ) {
+                                        sync_presence_mirror(&fabric, &updated);
+                                        current_avatar = Some(updated);
+                                    }
                                 }
                             }
                             ClientWorldMessage::Appearance {
@@ -607,19 +771,22 @@ async fn handle_world_socket(
                                 mount_id,
                                 pet_id,
                             } => {
-                                if let Some(updated) = fabric.world_hub().update_appearance(
-                                    &peer_id,
-                                    nickname,
-                                    hero_id,
-                                    second_class_id,
-                                    level,
-                                    guild_name,
-                                    guild_emblem,
-                                    mount_id,
-                                    pet_id,
-                                ) {
-                                    sync_presence_mirror(&fabric, &updated);
-                                    current_avatar = Some(updated);
+                                if let Some(ref room) = current_room {
+                                    if let Some(updated) = fabric.world_hub().update_appearance_in_room(
+                                        room,
+                                        &peer_id,
+                                        nickname,
+                                        hero_id,
+                                        second_class_id,
+                                        level,
+                                        guild_name,
+                                        guild_emblem,
+                                        mount_id,
+                                        pet_id,
+                                    ) {
+                                        sync_presence_mirror(&fabric, &updated);
+                                        current_avatar = Some(updated);
+                                    }
                                 }
                             }
                             ClientWorldMessage::ZoneTransfer {
@@ -644,6 +811,7 @@ async fn handle_world_socket(
                                         None,
                                     ) {
                                         Ok(joined) => {
+                                            active_realm = joined.avatar.realm_id.clone();
                                             if let Some(ref aid) = joined.avatar.account_id {
                                                 fabric.session_bridge().bind_knc_identity(
                                                     &tunnel_id,
@@ -673,9 +841,18 @@ async fn handle_world_socket(
                                                 "players": joined.snapshot,
                                             });
                                             current_avatar = Some(joined.avatar);
+                                            current_room = Some(joined.room);
                                             room_rx = Some(joined.rx);
+                                            last_sent_seq = joined.room_seq;
                                             if matches!(
-                                                enqueue_json(&out_tx, &mut backpressure_strikes, fabric.world_hub(), payload),
+                                                enqueue_json(
+                                                    &out_tx,
+                                                    &mut backpressure_strikes,
+                                                    fabric.world_hub(),
+                                                    &active_realm,
+                                                    &peer_id,
+                                                    payload,
+                                                ),
                                                 EnqueueStatus::Closed | EnqueueStatus::EvictSlowConsumer
                                             ) {
                                                 break;
@@ -694,17 +871,24 @@ async fn handle_world_socket(
                             }
                             ClientWorldMessage::Chat { message } => {
                                 if !chat_limiter.allow() {
-                                    fabric.world_hub().record_inbound_throttle();
+                                    fabric
+                                        .world_hub()
+                                        .record_inbound_throttle(&active_realm, &peer_id);
                                     continue;
                                 }
-                                if let Some((av, clean_msg)) = fabric.world_hub().broadcast_chat(&peer_id, &message) {
-                                    let _ = fabric.record_and_publish_chat(
-                                        "town",
-                                        &av.world_slug,
-                                        av.unit_uid,
-                                        &av.nickname,
-                                        &clean_msg,
-                                    );
+                                if let Some(ref room) = current_room {
+                                    if let Some((av, clean_msg)) = fabric
+                                        .world_hub()
+                                        .broadcast_chat_in_room(room, &peer_id, &message)
+                                    {
+                                        let _ = fabric.record_and_publish_chat(
+                                            "town",
+                                            &av.world_slug,
+                                            av.unit_uid,
+                                            &av.nickname,
+                                            &clean_msg,
+                                        );
+                                    }
                                 }
                             }
                             ClientWorldMessage::Whisper {
@@ -712,12 +896,50 @@ async fn handle_world_socket(
                                 message,
                             } => {
                                 if !chat_limiter.allow() {
-                                    fabric.world_hub().record_inbound_throttle();
+                                    fabric
+                                        .world_hub()
+                                        .record_inbound_throttle(&active_realm, &peer_id);
                                     continue;
                                 }
                                 let _ = fabric
                                     .world_hub()
                                     .send_whisper(&peer_id, &to_peer_id, &message);
+                            }
+                            ClientWorldMessage::SyncRequest {} => {
+                                if !sync_req_limiter.allow() {
+                                    fabric
+                                        .world_hub()
+                                        .record_inbound_throttle(&active_realm, &peer_id);
+                                    continue;
+                                }
+                                if let Some(ref room) = current_room {
+                                    let snap = fabric.world_hub().snapshot_for_room(room);
+                                    last_sent_seq = snap.room_seq;
+                                    let payload = json!({
+                                        "type": "world_snapshot",
+                                        "self_peer_id": peer_id,
+                                        "realm_id": snap.realm_id,
+                                        "world_slug": snap.world_slug,
+                                        "channel_id": snap.channel_id,
+                                        "generation_epoch": snap.generation_epoch,
+                                        "room_seq": snap.room_seq,
+                                        "online_count": snap.players.len(),
+                                        "players": snap.players,
+                                    });
+                                    if matches!(
+                                        enqueue_json(
+                                            &out_tx,
+                                            &mut backpressure_strikes,
+                                            fabric.world_hub(),
+                                            &active_realm,
+                                            &peer_id,
+                                            payload,
+                                        ),
+                                        EnqueueStatus::Closed | EnqueueStatus::EvictSlowConsumer
+                                    ) {
+                                        break;
+                                    }
+                                }
                             }
                             ClientWorldMessage::Ping { ts } => {
                                 if matches!(
@@ -725,6 +947,8 @@ async fn handle_world_socket(
                                         &out_tx,
                                         &mut backpressure_strikes,
                                         fabric.world_hub(),
+                                        &active_realm,
+                                        &peer_id,
                                         json!({
                                             "type": "pong",
                                             "ts": ts.unwrap_or(0),
@@ -744,9 +968,12 @@ async fn handle_world_socket(
                             &out_tx,
                             &mut backpressure_strikes,
                             fabric.world_hub(),
+                            &active_realm,
+                            &peer_id,
                             Message::Pong(p),
                         );
                     }
+                    Message::Pong(_) => {}
                     _ => {}
                 }
             }

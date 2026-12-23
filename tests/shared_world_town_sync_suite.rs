@@ -15,7 +15,10 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 use heav3ns_server::api::build_router;
 use heav3ns_server::build_in_memory_fabric;
-use heav3ns_server::core::world_instance::{WorldAvatarState, WorldReplayOutcome};
+use heav3ns_server::core::world_instance::{
+    RealmResourceQuota, SyncBoundaryFaultKind, WorldAvatarState, WorldReplayOutcome,
+    MAX_SPEED_CM_PER_SEC,
+};
 use heav3ns_server::domain::types::AccountStatus;
 
 type WsStream =
@@ -420,6 +423,294 @@ async fn multi_tenant_realm_isolation_quarantine_whisper_redaction_and_replay_ga
     // Recover realm -> joins allowed again with bumped epoch (3)
     let recovered = hub.recover_realm("rp-private");
     assert_eq!(recovered.generation_epoch, 3);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn adversarial_quotas_oversized_frame_supersede_velocity_clamp_aoi_and_zero_rewind() {
+    let fabric = build_in_memory_fabric();
+    let (_acc, tok_vael) = fabric
+        .register_account("adv_vael_sync", "AdvPass!1")
+        .unwrap();
+
+    let app = build_router(fabric.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("ws://{addr}/v1/world/ws/ruben_village");
+
+    // 1. Per-Realm Quota Enforcement (max_players = 2): 3rd player rejected with CloseFrame 4001!
+    fabric
+        .world_hub()
+        .set_realm_quota(
+            "quota-realm",
+            RealmResourceQuota {
+                max_players: 2,
+                max_rooms: 2,
+            },
+        )
+        .unwrap();
+    let (mut q1, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (mut q2, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (mut q3, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    q1.send(WsMsg::Text(
+        json!({ "type": "hello", "realm_id": "quota-realm", "nickname": "Q1" }).to_string(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut q1).await;
+    q2.send(WsMsg::Text(
+        json!({ "type": "hello", "realm_id": "quota-realm", "nickname": "Q2" }).to_string(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut q2).await;
+    q3.send(WsMsg::Text(
+        json!({ "type": "hello", "realm_id": "quota-realm", "nickname": "Q3" }).to_string(),
+    ))
+    .await
+    .unwrap();
+    let q3_closed = tokio::time::timeout(Duration::from_secs(2), q3.next())
+        .await
+        .expect("q3 must be rejected")
+        .expect("close item");
+    match q3_closed {
+        Ok(WsMsg::Close(Some(cf))) => assert_eq!(u16::from(cf.code), 4001),
+        Ok(WsMsg::Close(None)) | Err(_) => {}
+        other => panic!("expected CloseFrame 4001 on realm quota exceeded, got {other:?}"),
+    }
+
+    // 2. Oversized WS Frame Bomb (> 8192 bytes) -> rejected with CloseFrame 1009!
+    let (mut ws_bomb, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws_bomb
+        .send(WsMsg::Text(format!(
+            "{{\"type\":\"chat\",\"message\":\"{}\"}}",
+            "A".repeat(9_000)
+        )))
+        .await
+        .unwrap();
+    let bomb_closed = tokio::time::timeout(Duration::from_secs(2), ws_bomb.next())
+        .await
+        .expect("oversized frame must close socket")
+        .expect("close item");
+    match bomb_closed {
+        Ok(WsMsg::Close(Some(cf))) => assert_eq!(u16::from(cf.code), 1009),
+        Ok(WsMsg::Close(None)) | Err(_) => {}
+        other => panic!("expected CloseFrame 1009 on oversized frame, got {other:?}"),
+    }
+
+    // 3. Duplicate Authenticated Account Supersede (zero ghost clone!)
+    let (mut ws_old, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws_old
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "token": tok_vael,
+                "realm_id": "elrios-main",
+                "nickname": "Vael",
+                "guild_name": "RedKnights",
+                "pos": [0.0, 0.0, 0.0]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let s_old = recv_json(&mut ws_old).await;
+    assert_eq!(s_old["online_count"], 1);
+
+    let (mut ws_new, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws_new
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "token": tok_vael,
+                "realm_id": "elrios-main",
+                "nickname": "Vael",
+                "guild_name": "RedKnights",
+                "pos": [0.0, 0.0, 0.0]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let s_new = recv_json(&mut ws_new).await;
+    assert_eq!(
+        s_new["online_count"], 1,
+        "reconnecting same account MUST supersede old ghost peer so online_count stays 1"
+    );
+    let old_closed = tokio::time::timeout(Duration::from_secs(2), ws_old.next())
+        .await
+        .expect("superseded socket must close immediately")
+        .expect("close item");
+    match old_closed {
+        Ok(WsMsg::Close(Some(cf))) => assert_eq!(u16::from(cf.code), 4001),
+        Ok(WsMsg::Close(None)) | Err(_) => {}
+        other => panic!("expected CloseFrame 4001 on superseded socket, got {other:?}"),
+    }
+
+    // 4. Velocity Clamp Anti-Cheat + AOI Hysteresis & Guild Override + sync_request
+    let (mut ws_far_stranger, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (mut ws_far_guildie, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws_far_stranger
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "realm_id": "elrios-main",
+                "nickname": "FarStranger",
+                "pos": [6000.0, 0.0, 0.0]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json(&mut ws_far_stranger).await;
+    let _ = recv_until_type(&mut ws_new, "player_join").await;
+
+    ws_far_guildie
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "realm_id": "elrios-main",
+                "nickname": "FarGuildie",
+                "guild_name": "RedKnights",
+                "pos": [6000.0, 0.0, 0.0]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json(&mut ws_far_guildie).await;
+    let _ = recv_until_type(&mut ws_new, "player_join").await;
+    let _ = recv_until_type(&mut ws_far_stranger, "player_join").await;
+
+    // Vael moves with spoofed 1,000,000 cm/s velocity!
+    ws_new
+        .send(WsMsg::Text(
+            json!({
+                "type": "move",
+                "pos": [50.0, 0.0, 0.0],
+                "vel": [1_000_000.0, 0.0, 0.0],
+                "is_right": true,
+                "anim_state": "run"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+    // FarGuildie (same guild!) STILL receives Vael's batch with clamped velocity <= MAX_SPEED_CM_PER_SEC!
+    let guild_batch = recv_until_type(&mut ws_far_guildie, "world_delta_batch").await;
+    let vx = guild_batch["deltas"][0]["vel"][0].as_f64().unwrap();
+    assert!(
+        vx <= (MAX_SPEED_CM_PER_SEC as f64) + 0.5,
+        "velocity must be clamped to MAX_SPEED_CM_PER_SEC, got {vx}"
+    );
+
+    // Cross-realm whisper attempt denied & logged in attribution audit!
+    let q1_peer = fabric
+        .world_hub()
+        .list_instances_filtered(Some("quota-realm"))
+        .1[0]
+        .room_seq;
+    assert!(q1_peer >= 1);
+    let _ = fabric.world_hub().send_whisper(
+        s_new["self_peer_id"].as_str().unwrap(),
+        "nonexistent",
+        "hi",
+    );
+    // Grab an actual peer_id from quota-realm via sync_request on q1
+    q1.send(WsMsg::Text(json!({ "type": "sync_request" }).to_string()))
+        .await
+        .unwrap();
+    let q1_snap = recv_until_type(&mut q1, "world_snapshot").await;
+    let q1_pid = q1_snap["self_peer_id"].as_str().unwrap();
+    let denied = fabric.world_hub().send_whisper(
+        s_new["self_peer_id"].as_str().unwrap(),
+        q1_pid,
+        "cross-realm leak attempt",
+    );
+    assert!(denied.is_none(), "cross-realm whisper MUST be denied");
+
+    // 5. Zero-Rewind Resume Proof: Vael moves to x=100 -> flush -> moves to x=420 -> flush -> sends chat.
+    //    Rejoiner requesting resume_from_seq BEFORE x=100 gets authoritative x=420 in snapshot + missed chat ONLY
+    //    and NEVER receives obsolete x=100 world_delta_batch!
+    let seq_before = guild_batch["seq"].as_u64().unwrap();
+    ws_new
+        .send(WsMsg::Text(
+            json!({ "type": "move", "pos": [100.0, 0.0, 0.0], "anim_state": "run" }).to_string(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    ws_new
+        .send(WsMsg::Text(
+            json!({ "type": "move", "pos": [420.0, 0.0, 0.0], "anim_state": "wait" }).to_string(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    ws_new
+        .send(WsMsg::Text(
+            json!({ "type": "chat", "message": "Zero-rewind chat!" }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_until_type(&mut ws_new, "world_chat").await;
+
+    let (mut ws_resume, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws_resume
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "realm_id": "elrios-main",
+                "nickname": "ZeroRewindPeer",
+                "resume_from_seq": seq_before
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let r_snap = recv_json(&mut ws_resume).await;
+    assert_eq!(r_snap["type"], "world_snapshot");
+    let vael_in_snap = r_snap["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["nickname"] == "Vael")
+        .unwrap();
+    assert!((vael_in_snap["pos"][0].as_f64().unwrap() - 420.0).abs() < 0.1);
+    // Next frame MUST be the missed world_chat — NOT an obsolete x=100 world_delta_batch!
+    let r_next = recv_json(&mut ws_resume).await;
+    assert_eq!(
+        r_next["type"], "world_chat",
+        "zero-rewind resume must NOT replay stale delta batches behind snapshot; got {r_next:?}"
+    );
+    assert_eq!(r_next["message"], "Zero-rewind chat!");
+
+    let tel = fabric.world_hub().telemetry();
+    assert!(tel.quota_rejections_total >= 1);
+    assert!(tel.oversized_frames_rejected >= 1);
+    assert!(tel.duplicate_peers_superseded >= 1);
+    assert!(tel.cross_realm_violations_denied >= 1);
+    assert!(tel.aoi_deltas_filtered >= 1);
+
+    let attrs = fabric.world_hub().attribution_events(50);
+    assert!(attrs
+        .iter()
+        .any(|e| e.fault == SyncBoundaryFaultKind::RealmQuotaExceeded));
+    assert!(attrs
+        .iter()
+        .any(|e| e.fault == SyncBoundaryFaultKind::OversizedFrameRejected));
+    assert!(attrs
+        .iter()
+        .any(|e| e.fault == SyncBoundaryFaultKind::DuplicateAccountSuperseded));
+    assert!(attrs
+        .iter()
+        .any(|e| e.fault == SyncBoundaryFaultKind::CrossRealmWhisperDenied));
 
     server.abort();
 }

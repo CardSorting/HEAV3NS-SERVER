@@ -1,16 +1,21 @@
 // [LAYER: DOMAIN]
-//! Pure domain value objects, multi-tenant realm isolation state (`ADR-0009`),
-//! coalesced delta batch schemas (`ADR-0014`), monotonic replay outcomes (`REPORT-043`),
-//! and Area-of-Interest (AOI) spatial relevance rules for shared-world real-time sync.
+//! Pure domain value objects, multi-tenant realm isolation boundaries & quotas (`ADR-0009`),
+//! attribution audit events, coalesced delta batch schemas (`ADR-0014`), monotonic replay
+//! outcomes (`REPORT-043`), and spatial Area-of-Interest (AOI) hysteresis rules.
 //! Hard Invariant: 0% I/O.
 
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_REALM_ID: &str = "elrios-main";
 pub const MAX_PLAYERS_PER_CHANNEL: usize = 64;
+pub const MAX_CHANNELS_PER_WORLD: usize = 32;
+pub const MAX_GLOBAL_REALMS: usize = 256;
 pub const MAX_ROOM_REPLAY_RING: usize = 256;
-pub const DEFAULT_AOI_RADIUS_CM: f32 = 3_500.0;
+pub const MAX_ATTRIBUTION_EVENTS: usize = 512;
+pub const DEFAULT_AOI_ENTER_CM: f32 = 3_500.0;
+pub const DEFAULT_AOI_EXIT_CM: f32 = 4_000.0;
 pub const WORLD_TICK_INTERVAL_MS: u64 = 50; // 20 Hz server delta batch cadence
+pub const MAX_SPEED_CM_PER_SEC: f32 = 2_500.0;
 const COORD_LIMIT: f32 = 1_000_000.0;
 
 pub fn default_realm_id() -> String {
@@ -47,6 +52,21 @@ pub fn sanitize_world_slug(raw: &str) -> String {
     }
 }
 
+pub fn sanitize_channel_id(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 pub fn sanitize_vec3(v: [f32; 3]) -> [f32; 3] {
     [
         if v[0].is_finite() {
@@ -67,6 +87,20 @@ pub fn sanitize_vec3(v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Clamps velocity vector magnitude to `MAX_SPEED_CM_PER_SEC` so spoofed velocity payloads
+/// cannot launch dead-reckoning avatars across the map on sibling clients.
+pub fn sanitize_velocity(v: [f32; 3]) -> [f32; 3] {
+    let clean = sanitize_vec3(v);
+    let mag_sq = clean[0] * clean[0] + clean[1] * clean[1] + clean[2] * clean[2];
+    let max_sq = MAX_SPEED_CM_PER_SEC * MAX_SPEED_CM_PER_SEC;
+    if mag_sq > max_sq && mag_sq.is_finite() {
+        let scale = MAX_SPEED_CM_PER_SEC / mag_sq.sqrt();
+        [clean[0] * scale, clean[1] * scale, clean[2] * scale]
+    } else {
+        clean
+    }
+}
+
 /// Pure spatial Area-of-Interest check in Elsword centimeter coordinates.
 pub fn within_aoi(a: [f32; 3], b: [f32; 3], radius_cm: f32) -> bool {
     let dx = a[0] - b[0];
@@ -82,6 +116,22 @@ pub enum RealmStatus {
     Quarantined,
 }
 
+/// Per-realm resource limits (`ADR-0009` noisy-neighbor & room-exhaustion protection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealmResourceQuota {
+    pub max_players: usize,
+    pub max_rooms: usize,
+}
+
+impl Default for RealmResourceQuota {
+    fn default() -> Self {
+        Self {
+            max_players: 512,
+            max_rooms: 64,
+        }
+    }
+}
+
 /// Three-Boundary Multi-Tenant Realm Isolation state (`ADR-0009`).
 /// Quarantining a realm bumps `generation_epoch` and isolates/evicts only that realm.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,8 +139,35 @@ pub struct RealmIsolationState {
     pub realm_id: String,
     pub status: RealmStatus,
     pub generation_epoch: u64,
+    pub quota: RealmResourceQuota,
     pub quarantine_reason: Option<String>,
     pub updated_at: String,
+}
+
+/// Structured boundary fault classification mirroring GALXAI `IsolationAttributionEvent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncBoundaryFaultKind {
+    RealmQuarantined,
+    RealmRecovered,
+    RealmQuotaExceeded,
+    GlobalRealmCapExceeded,
+    CrossRealmWhisperDenied,
+    SlowConsumerEvicted,
+    InboundFloodThrottled,
+    OversizedFrameRejected,
+    HelloHandshakeTimeout,
+    HeartbeatZombieEvicted,
+    DuplicateAccountSuperseded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncAttributionEvent {
+    pub realm_id: String,
+    pub peer_id: Option<String>,
+    pub fault: SyncBoundaryFaultKind,
+    pub detail: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +264,11 @@ pub enum WorldBroadcastEvent {
         generation_epoch: u64,
         reason: String,
     },
+    /// Emitted when an authenticated account reconnects on a new socket, evicting its stale ghost peer.
+    PeerSuperseded {
+        superseded_peer_id: String,
+        reason: String,
+    },
 }
 
 /// Monotonically sequenced broadcast envelope (`REPORT-043` / `StreamHubDO` parity).
@@ -202,6 +284,7 @@ pub struct SequencedWorldEvent {
 pub enum WorldReplayOutcome {
     NoneRequested,
     Replayed {
+        requested_after: u64,
         current_seq: u64,
         events: Vec<SequencedWorldEvent>,
     },
@@ -224,6 +307,13 @@ pub struct WorldInstanceSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealmTelemetrySummary {
+    pub realm: RealmIsolationState,
+    pub online_players: usize,
+    pub active_rooms: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldSyncTelemetry {
     pub total_online: usize,
     pub active_rooms: usize,
@@ -234,7 +324,13 @@ pub struct WorldSyncTelemetry {
     pub replays_served: u64,
     pub gaps_signaled: u64,
     pub whispers_delivered: u64,
+    pub cross_realm_violations_denied: u64,
+    pub quota_rejections_total: u64,
     pub slow_consumers_dropped: u64,
     pub inbound_throttled_total: u64,
+    pub oversized_frames_rejected: u64,
+    pub hello_timeouts_evicted: u64,
+    pub zombie_timeouts_evicted: u64,
+    pub duplicate_peers_superseded: u64,
     pub aoi_deltas_filtered: u64,
 }

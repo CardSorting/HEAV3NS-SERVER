@@ -639,6 +639,49 @@ test("GameStreamHubDO, GameCoordinationDO, SingleFlightDO & Worker edge parity",
     assert.equal(mtStats.batches_published, 1);
     assert.equal(mtStats.ws_subscribers, 2);
     assert.equal(typeof mtStats.keepalives_sent, "number");
+
+    // 9. Zenith Pass 8: Edge /quarantine per-realm eviction, 256 KiB /publish cap, and SSE Abort cleanup
+    let mainClosedCode = null;
+    let rpClosedCode = null;
+    fakeMainWs.close = (code) => {
+      mainClosedCode = code;
+    };
+    fakeRpWs.close = (code) => {
+      rpClosedCode = code;
+    };
+    const qResp = await (
+      await mtHub.fetch(
+        new Request("http://stream.internal/quarantine", {
+          method: "POST",
+          body: JSON.stringify({ realm_id: "rp-private", reason: "edge_flood" }),
+        })
+      )
+    ).json();
+    assert.equal(qResp.ok, true);
+    assert.equal(qResp.evicted_ws, 1);
+    assert.equal(rpClosedCode, 4001, "quarantined realm WS must receive CloseFrame 4001");
+    assert.equal(mainClosedCode, null, "sibling realm elrios-main WS must NOT be closed");
+
+    // Oversized /publish (> 256 KiB) rejected with 413
+    const hugePub = await mtHub.fetch(
+      new Request("http://stream.internal/publish", {
+        method: "POST",
+        body: JSON.stringify({ event: "huge", data: "x".repeat(270_000) }),
+      })
+    );
+    assert.equal(hugePub.status, 413);
+
+    // SSE request.signal abort immediately removes controller (zero leak!)
+    const ac = new AbortController();
+    const sseRes = await mtHub.fetch(
+      new Request("http://stream.internal/subscribe?realm_id=elrios-main", { signal: ac.signal })
+    );
+    assert.equal(sseRes.status, 200);
+    const statsBeforeAbort = await (await mtHub.fetch(new Request("http://stream.internal/stats"))).json();
+    assert.equal(statsBeforeAbort.sse_subscribers, 1);
+    ac.abort();
+    const statsAfterAbort = await (await mtHub.fetch(new Request("http://stream.internal/stats"))).json();
+    assert.equal(statsAfterAbort.sse_subscribers, 0, "aborted SSE subscriber must be cleaned up immediately");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

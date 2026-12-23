@@ -146,8 +146,16 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             post(routes_admin::contain_account),
         )
         .route(
+            "/v1/admin/realms/telemetry",
+            get(routes_admin::realms_telemetry),
+        )
+        .route(
             "/v1/admin/realms/:realm_id/quarantine",
             post(routes_admin::set_realm_quarantine),
+        )
+        .route(
+            "/v1/admin/realms/:realm_id/quota",
+            put(routes_admin::set_realm_quota),
         )
         .route(
             "/v1/admin/infra/telemetry",
