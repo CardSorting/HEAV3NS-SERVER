@@ -165,6 +165,18 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
         .route("/v1/admin/audit", get(routes_admin::recent_audit))
         .route("/v1/admin/chat/logs", get(routes_admin::recent_chat_logs))
         .route(
+            "/v1/admin/observability/summary",
+            get(routes_admin::observability_summary),
+        )
+        .route(
+            "/v1/admin/observability/events",
+            get(routes_admin::observability_events),
+        )
+        .route(
+            "/v1/admin/observability/sessions",
+            get(routes_admin::observability_sessions),
+        )
+        .route(
             "/v1/admin/accounts/:account_id/contain",
             post(routes_admin::contain_account),
         )

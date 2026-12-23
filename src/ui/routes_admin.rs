@@ -13,6 +13,7 @@ use crate::core::lifecycle_gate::OperationalMode;
 use crate::core::world_instance::{RealmResourceQuota, RealmStatus};
 use crate::core::HeavensGameFabric;
 use crate::domain::economics::EconomicContainmentPolicy;
+use crate::domain::observability::ObsSeverity;
 use crate::domain::types::AccountStatus;
 use crate::ui::http_helpers::{error_response, json_ok, require_platform_admin};
 
@@ -107,6 +108,75 @@ pub async fn recent_chat_logs(
     json_ok(json!({ "ok": true, "count": logs.len(), "messages": logs }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AdminObsEventsQuery {
+    pub severity: Option<String>,
+    pub subsystem: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminObsSessionsQuery {
+    pub active_only: Option<bool>,
+    pub limit: Option<usize>,
+}
+
+/// Executive live game observability summary (`GET /v1/admin/observability/summary`).
+/// Zero-PII DAU/WAU/MAU, stickiness, D1/D7 retention, CCU, session p50/p95/p99, monetization & 14d trend.
+pub async fn observability_summary(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    let summary = fabric.obs().summary(
+        fabric.world_hub().total_online(),
+        fabric.ledger().list_accounts().len() as u64,
+    );
+    json_ok(json!({ "ok": true, "observability": summary }))
+}
+
+/// Bounded ring-buffer structured observability events (`GET /v1/admin/observability/events`).
+pub async fn observability_events(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<AdminObsEventsQuery>,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    let sev = q.severity.as_deref().and_then(ObsSeverity::parse_label);
+    let events = fabric
+        .obs()
+        .recent_events(sev, q.subsystem.as_deref(), q.limit.unwrap_or(100));
+    json_ok(json!({
+        "ok": true,
+        "summary": fabric.obs().ring_summary(),
+        "count": events.len(),
+        "events": events,
+    }))
+}
+
+/// Live & recently completed zero-PII gameplay sessions (`GET /v1/admin/observability/sessions`).
+pub async fn observability_sessions(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<AdminObsSessionsQuery>,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    let sessions = fabric
+        .obs()
+        .list_sessions(q.active_only.unwrap_or(false), q.limit.unwrap_or(50));
+    json_ok(json!({
+        "ok": true,
+        "count": sessions.len(),
+        "sessions": sessions,
+    }))
+}
+
 pub async fn contain_account(
     State(fabric): State<HeavensGameFabric>,
     headers: HeaderMap,
@@ -183,7 +253,11 @@ pub async fn infra_telemetry(
             "stream_topics": fabric.stream_hub().active_topics(),
             "pvp_queue_depth": pvp_depth,
             "dungeon_queue_depth": dungeon_depth,
-        }
+        },
+        "engagement": fabric.obs().summary(
+            fabric.world_hub().total_online(),
+            fabric.ledger().list_accounts().len() as u64,
+        )
     }))
 }
 

@@ -616,6 +616,129 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     return Response.json({ ok: true, id });
   }
 
+  // Internal D1 zero-PII game observability & DAU/session rollup writer (gated by HEAV3NS_INTERNAL_SECRET)
+  if (url.pathname === "/internal/persistence/telemetry") {
+    if (!verifyInternalSecret(request, env)) {
+      return edgeErrorJson(403, "forbidden", "Invalid internal secret");
+    }
+    if (request.method !== "POST") {
+      return edgeErrorJson(405, "method_not_allowed", "Only POST is supported.");
+    }
+    if (!env.DB) {
+      return edgeErrorJson(503, "db_unavailable", "D1 DB binding not available.");
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return edgeErrorJson(400, "invalid_json", "Expected JSON telemetry event.");
+    }
+    const kind = String(body.kind ?? "");
+    if (kind === "daily_active") {
+      const dayUtc = String(body.day_utc ?? "").slice(0, 16);
+      const accountHash = String(body.account_hash ?? "").slice(0, 64);
+      const seenAt = String(body.seen_at ?? new Date().toISOString()).slice(0, 64);
+      if (!dayUtc || !accountHash) {
+        return edgeErrorJson(400, "invalid_telemetry", "Missing day_utc or account_hash.");
+      }
+      await env.DB.prepare(
+        `INSERT INTO daily_active_accounts (day_utc, account_hash, first_seen_at, last_seen_at, sessions_count)
+         VALUES (?1, ?2, ?3, ?3, 1)
+         ON CONFLICT(day_utc, account_hash) DO UPDATE SET
+           last_seen_at = excluded.last_seen_at,
+           sessions_count = daily_active_accounts.sessions_count + 1`
+      )
+        .bind(dayUtc, accountHash, seenAt)
+        .run();
+      return Response.json({ ok: true, kind });
+    }
+    if (kind === "session_ended") {
+      const sessionId = String(body.session_id ?? "").slice(0, 96);
+      const accountHash = String(body.account_hash ?? "").slice(0, 64);
+      if (!sessionId || !accountHash) {
+        return edgeErrorJson(400, "invalid_telemetry", "Missing session_id or account_hash.");
+      }
+      await env.DB.prepare(
+        `INSERT INTO game_sessions_log (
+           session_id, account_hash, realm_id, world_slug, hero_id, status,
+           started_at, ended_at, duration_ms, chat_count, zone_transfers
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(session_id) DO UPDATE SET
+           world_slug = excluded.world_slug,
+           hero_id = excluded.hero_id,
+           status = excluded.status,
+           ended_at = excluded.ended_at,
+           duration_ms = excluded.duration_ms,
+           chat_count = excluded.chat_count,
+           zone_transfers = excluded.zone_transfers`
+      )
+        .bind(
+          sessionId,
+          accountHash,
+          String(body.realm_id ?? "elrios-main").slice(0, 64),
+          String(body.world_slug ?? "ruben_village").slice(0, 64),
+          String(body.hero_id ?? "elsword").slice(0, 32),
+          String(body.status ?? "completed").slice(0, 32),
+          String(body.started_at ?? new Date().toISOString()).slice(0, 64),
+          String(body.ended_at ?? new Date().toISOString()).slice(0, 64),
+          Math.max(0, Math.trunc(Number(body.duration_ms ?? 0))),
+          Math.max(0, Math.trunc(Number(body.chat_count ?? 0))),
+          Math.max(0, Math.trunc(Number(body.zone_transfers ?? 0)))
+        )
+        .run();
+      return Response.json({ ok: true, kind });
+    }
+    if (kind === "daily_metrics_snapshot") {
+      const dayUtc = String(body.day_utc ?? "").slice(0, 16);
+      if (!dayUtc) {
+        return edgeErrorJson(400, "invalid_telemetry", "Missing day_utc.");
+      }
+      await env.DB.prepare(
+        `INSERT INTO daily_game_metrics (
+           day_utc, registrations, logins, auth_failures, peak_ccu,
+           sessions_started, sessions_completed, total_session_ms,
+           town_chats, whispers, cashshop_purchases, gacha_wishes,
+           iap_transactions, iap_revenue_cents, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(day_utc) DO UPDATE SET
+           registrations = MAX(daily_game_metrics.registrations, excluded.registrations),
+           logins = MAX(daily_game_metrics.logins, excluded.logins),
+           auth_failures = MAX(daily_game_metrics.auth_failures, excluded.auth_failures),
+           peak_ccu = MAX(daily_game_metrics.peak_ccu, excluded.peak_ccu),
+           sessions_started = MAX(daily_game_metrics.sessions_started, excluded.sessions_started),
+           sessions_completed = MAX(daily_game_metrics.sessions_completed, excluded.sessions_completed),
+           total_session_ms = MAX(daily_game_metrics.total_session_ms, excluded.total_session_ms),
+           town_chats = MAX(daily_game_metrics.town_chats, excluded.town_chats),
+           whispers = MAX(daily_game_metrics.whispers, excluded.whispers),
+           cashshop_purchases = MAX(daily_game_metrics.cashshop_purchases, excluded.cashshop_purchases),
+           gacha_wishes = MAX(daily_game_metrics.gacha_wishes, excluded.gacha_wishes),
+           iap_transactions = MAX(daily_game_metrics.iap_transactions, excluded.iap_transactions),
+           iap_revenue_cents = MAX(daily_game_metrics.iap_revenue_cents, excluded.iap_revenue_cents),
+           updated_at = excluded.updated_at`
+      )
+        .bind(
+          dayUtc,
+          Math.max(0, Math.trunc(Number(body.registrations ?? 0))),
+          Math.max(0, Math.trunc(Number(body.logins ?? 0))),
+          Math.max(0, Math.trunc(Number(body.auth_failures ?? 0))),
+          Math.max(0, Math.trunc(Number(body.peak_ccu ?? 0))),
+          Math.max(0, Math.trunc(Number(body.sessions_started ?? 0))),
+          Math.max(0, Math.trunc(Number(body.sessions_completed ?? 0))),
+          Math.max(0, Math.trunc(Number(body.total_session_ms ?? 0))),
+          Math.max(0, Math.trunc(Number(body.town_chats ?? 0))),
+          Math.max(0, Math.trunc(Number(body.whispers ?? 0))),
+          Math.max(0, Math.trunc(Number(body.cashshop_purchases ?? 0))),
+          Math.max(0, Math.trunc(Number(body.gacha_wishes ?? 0))),
+          Math.max(0, Math.trunc(Number(body.iap_transactions ?? 0))),
+          Math.max(0, Math.trunc(Number(body.iap_revenue_cents ?? 0))),
+          String(body.updated_at ?? new Date().toISOString()).slice(0, 64)
+        )
+        .run();
+      return Response.json({ ok: true, kind });
+    }
+    return edgeErrorJson(400, "unknown_telemetry_kind", `Unsupported telemetry kind '${kind}'.`);
+  }
+
   // Authenticated high-throughput R2 public asset sync bridge (strictly gated by HEAV3NS_INTERNAL_SECRET)
   if (url.pathname === "/internal/assets/object") {
     if (!verifyInternalSecret(request, env)) {

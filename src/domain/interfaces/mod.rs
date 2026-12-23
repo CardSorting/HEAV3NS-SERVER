@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::error::ServerError;
 use crate::domain::iap::{IapWebhookEvent, VerifiedStoreReceipt};
+use crate::domain::observability::{DailyTelemetryRollup, TelemetrySinkEvent};
 use crate::domain::partition_lanes::{
     AssetCompressionStats, D1MirrorTelemetry, DrSnapshotVerification, MatchEventSegment,
     MatchResultManifest,
@@ -135,6 +136,10 @@ pub trait IGameLedger: Send + Sync {
         channel: Option<&str>,
         limit: usize,
     ) -> Vec<ChatMessageRecord>;
+
+    fn load_telemetry_rollups(&self) -> Vec<DailyTelemetryRollup>;
+    fn save_telemetry_rollup(&self, rollup: DailyTelemetryRollup) -> Result<(), ServerError>;
+    fn ship_telemetry_sink_event(&self, event: TelemetrySinkEvent);
 }
 
 pub trait IAssetObjectStore: Send + Sync {

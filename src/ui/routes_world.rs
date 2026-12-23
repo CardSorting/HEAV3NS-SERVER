@@ -32,6 +32,7 @@ use crate::core::world_instance::{
     WorldBroadcastEvent, WorldInstanceHub, WorldReplayOutcome, DEFAULT_REALM_ID,
 };
 use crate::core::HeavensGameFabric;
+use crate::domain::observability::GameSessionStatus;
 use crate::domain::types::VillagePresenceEntry;
 use crate::ui::http_helpers::json_ok;
 
@@ -675,6 +676,13 @@ async fn handle_world_socket(
                                             "players": joined.snapshot,
                                         });
                                         let room_handle = joined.room;
+                                        fabric.obs().start_game_session(
+                                            &peer_id,
+                                            joined.avatar.account_id.as_deref(),
+                                            &joined.avatar.realm_id,
+                                            &joined.avatar.world_slug,
+                                            &joined.avatar.hero_id,
+                                        );
                                         current_avatar = Some(joined.avatar);
                                         current_room = Some(Arc::clone(&room_handle));
                                         room_rx = Some(joined.rx);
@@ -757,6 +765,7 @@ async fn handle_world_socket(
                                         pose_id,
                                     ) {
                                         sync_presence_mirror(&fabric, &updated);
+                                        fabric.obs().note_session_hero_change(&peer_id, &updated.hero_id);
                                         current_avatar = Some(updated);
                                     }
                                 }
@@ -785,6 +794,7 @@ async fn handle_world_socket(
                                         pet_id,
                                     ) {
                                         sync_presence_mirror(&fabric, &updated);
+                                        fabric.obs().note_session_hero_change(&peer_id, &updated.hero_id);
                                         current_avatar = Some(updated);
                                     }
                                 }
@@ -829,6 +839,10 @@ async fn handle_world_socket(
                                                 );
                                             }
                                             sync_presence_mirror(&fabric, &joined.avatar);
+                                            fabric.obs().note_session_zone_transfer(
+                                                &peer_id,
+                                                &joined.avatar.world_slug,
+                                            );
                                             let payload = json!({
                                                 "type": "world_snapshot",
                                                 "self_peer_id": joined.avatar.peer_id,
@@ -996,6 +1010,9 @@ async fn handle_world_socket(
 
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_millis(250), writer_task).await;
+    fabric
+        .obs()
+        .end_game_session(&peer_id, GameSessionStatus::Completed);
     fabric.world_hub().leave(&peer_id);
     fabric.session_bridge().unregister_knc_tunnel(&tunnel_id);
 }

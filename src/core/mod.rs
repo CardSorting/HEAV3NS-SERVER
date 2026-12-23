@@ -5,6 +5,7 @@
 
 pub mod economic_containment;
 pub mod fabric;
+pub mod game_observability;
 pub mod knc_session;
 pub mod lifecycle_gate;
 pub mod matchmaking;

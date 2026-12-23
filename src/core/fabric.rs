@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::core::economic_containment::EconomicContainmentController;
+use crate::core::game_observability::GameObservabilityHub;
 use crate::core::lifecycle_gate::{LifecycleSnapshot, OperationalMode, RuntimeLifecycleGate};
 use crate::core::matchmaking::MatchmakingCoordinator;
 use crate::core::partitioned_ledger::PartitionedRealmRouter;
@@ -49,6 +50,7 @@ pub struct HeavensGameFabric {
     job_queue: Arc<dyn IJobQueue>,
     iap_verifier: Arc<dyn IIapReceiptVerifier>,
     telemetry: Arc<SecurityTelemetryHub>,
+    obs: Arc<GameObservabilityHub>,
     matchmaking: Arc<MatchmakingCoordinator>,
     udp_relay: Arc<UdpRelayCoordinator>,
     world_hub: Arc<WorldInstanceHub>,
@@ -85,6 +87,7 @@ impl HeavensGameFabric {
         if let Some(persisted_policy) = ledger.load_economic_policy() {
             economics.hydrate_policy(persisted_policy);
         }
+        let obs = Arc::new(GameObservabilityHub::new(Arc::clone(&ledger)));
         Self {
             ledger,
             assets,
@@ -94,6 +97,7 @@ impl HeavensGameFabric {
             job_queue,
             iap_verifier,
             telemetry: Arc::new(SecurityTelemetryHub::new()),
+            obs,
             matchmaking: Arc::new(MatchmakingCoordinator::new()),
             udp_relay: Arc::new(UdpRelayCoordinator::new()),
             world_hub: Arc::new(WorldInstanceHub::new()),
@@ -263,6 +267,9 @@ impl HeavensGameFabric {
     pub fn telemetry(&self) -> &Arc<SecurityTelemetryHub> {
         &self.telemetry
     }
+    pub fn obs(&self) -> &Arc<GameObservabilityHub> {
+        &self.obs
+    }
     pub fn matchmaking(&self) -> &Arc<MatchmakingCoordinator> {
         &self.matchmaking
     }
@@ -328,6 +335,7 @@ impl HeavensGameFabric {
         let hash = self.vault.hash_password(password)?;
         let account = self.ledger.create_account(&username, &hash)?;
         let token = self.issue_session(&account)?;
+        self.obs.record_registration(&account.account_id);
         let ev = self.telemetry.record(
             "auth.register",
             "info",
@@ -363,6 +371,7 @@ impl HeavensGameFabric {
 
         let Some(account) = self.ledger.find_account_by_username(raw_username) else {
             self.telemetry.inc_auth_failure();
+            self.obs.record_login(None, false);
             return Err(ServerError::Unauthorized(
                 "Invalid username or password.".to_string(),
             ));
@@ -384,6 +393,7 @@ impl HeavensGameFabric {
         }
         if !self.vault.verify_password(password, &account.password_hash) {
             self.telemetry.inc_auth_failure();
+            self.obs.record_login(Some(&account.account_id), false);
             self.telemetry.record_abuse_signal(
                 client_ip,
                 Some(&account.account_id),
@@ -403,6 +413,7 @@ impl HeavensGameFabric {
 
         self.telemetry.inc_auth_success();
         self.telemetry.note_clean_auth(client_ip);
+        self.obs.record_login(Some(&account.account_id), true);
         let token = self.issue_session(&account)?;
         Ok((account, token))
     }
@@ -1018,6 +1029,8 @@ impl HeavensGameFabric {
         };
         // Durable backend persistence (CRC32 WAL + R2 snapshot + D1 chat_logs); NEVER replayed to users on relog!
         let _ = self.ledger.record_chat_message(rec.clone());
+        self.obs
+            .record_chat_activity(None, rec.sender_account_id.as_deref(), false);
         let _ = self.knc_chat_tx.send(rec.clone());
         self.stream_hub.publish(
             &format!("world:{world_slug}"),
@@ -1059,6 +1072,8 @@ impl HeavensGameFabric {
             created_at: Utc::now().to_rfc3339(),
         };
         let _ = self.ledger.record_chat_message(rec.clone());
+        self.obs
+            .record_chat_activity(None, rec.sender_account_id.as_deref(), true);
         rec
     }
 

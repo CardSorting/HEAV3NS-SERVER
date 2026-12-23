@@ -719,6 +719,103 @@ test("GameStreamHubDO, GameCoordinationDO, SingleFlightDO & Worker edge parity",
     assert.ok(savedRow, "chat log must be durably persisted into D1 chat_logs table");
     assert.equal(savedRow.sender_nick, "bozoegg");
     assert.equal(savedRow.message, "Persisted in D1 but hidden on relog!");
+
+    // 8. Internal D1 zero-PII game observability & DAU/session rollup bridge
+    const unauthTel = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/telemetry", {
+        method: "POST",
+        body: JSON.stringify({ kind: "daily_active", day_utc: "2026-12-23", account_hash: "acct_abc" }),
+      }),
+      env
+    );
+    assert.equal(unauthTel.status, 403);
+
+    const telHeaders = {
+      "content-type": "application/json",
+      "x-heav3ns-internal-secret": env.HEAV3NS_INTERNAL_SECRET,
+    };
+    const rDaily = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/telemetry", {
+        method: "POST",
+        headers: telHeaders,
+        body: JSON.stringify({
+          kind: "daily_active",
+          day_utc: "2026-12-23",
+          account_hash: "acct_0123456789abcdef01234567",
+          seen_at: "2026-12-23T19:40:00Z",
+        }),
+      }),
+      env
+    );
+    assert.equal(rDaily.status, 200);
+
+    const rSess = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/telemetry", {
+        method: "POST",
+        headers: telHeaders,
+        body: JSON.stringify({
+          kind: "session_ended",
+          session_id: "peer_obs_1",
+          account_hash: "acct_0123456789abcdef01234567",
+          realm_id: "elrios-main",
+          world_slug: "ruben_village",
+          hero_id: "raven",
+          status: "completed",
+          started_at: "2026-12-23T19:30:00Z",
+          ended_at: "2026-12-23T19:40:00Z",
+          duration_ms: 600000,
+          chat_count: 4,
+          zone_transfers: 2,
+        }),
+      }),
+      env
+    );
+    assert.equal(rSess.status, 200);
+
+    const rMetrics = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/telemetry", {
+        method: "POST",
+        headers: telHeaders,
+        body: JSON.stringify({
+          kind: "daily_metrics_snapshot",
+          day_utc: "2026-12-23",
+          registrations: 5,
+          logins: 12,
+          auth_failures: 1,
+          peak_ccu: 8,
+          sessions_started: 10,
+          sessions_completed: 7,
+          total_session_ms: 4200000,
+          town_chats: 40,
+          whispers: 6,
+          cashshop_purchases: 3,
+          gacha_wishes: 20,
+          iap_transactions: 2,
+          iap_revenue_cents: 1998,
+          updated_at: "2026-12-23T19:40:00Z",
+        }),
+      }),
+      env
+    );
+    assert.equal(rMetrics.status, 200);
+
+    const dauRow = await d1
+      .prepare("SELECT * FROM daily_active_accounts WHERE day_utc = ?1 AND account_hash = ?2")
+      .bind("2026-12-23", "acct_0123456789abcdef01234567")
+      .first();
+    assert.ok(dauRow);
+    const sessRow = await d1
+      .prepare("SELECT * FROM game_sessions_log WHERE session_id = ?1")
+      .bind("peer_obs_1")
+      .first();
+    assert.ok(sessRow);
+    assert.equal(sessRow.duration_ms, 600000);
+    const metricRow = await d1
+      .prepare("SELECT * FROM daily_game_metrics WHERE day_utc = ?1")
+      .bind("2026-12-23")
+      .first();
+    assert.ok(metricRow);
+    assert.equal(metricRow.iap_revenue_cents, 1998);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

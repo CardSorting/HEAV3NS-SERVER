@@ -23,6 +23,9 @@ use uuid::Uuid;
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::error::ServerError;
 use crate::domain::interfaces::IGameLedger;
+use crate::domain::observability::{
+    DailyTelemetryRollup, TelemetrySinkEvent, MAX_ROLLING_TELEMETRY_DAYS,
+};
 use crate::domain::partition_lanes::{D1MirrorTelemetry, DrSnapshotVerification};
 use crate::domain::settlement::DurableTxOutcome;
 use crate::domain::types::{
@@ -68,6 +71,8 @@ struct LedgerState {
     tx_outcome_order: Vec<String>,
     #[serde(default)]
     economic_policy: Option<EconomicContainmentPolicy>,
+    #[serde(default)]
+    telemetry_days: BTreeMap<String, DailyTelemetryRollup>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +229,9 @@ enum WalOp {
     RecordChatMessage {
         record: ChatMessageRecord,
     },
+    UpsertTelemetryRollup {
+        rollup: DailyTelemetryRollup,
+    },
 }
 
 struct WalMetrics {
@@ -256,6 +264,7 @@ impl Default for WalMetrics {
 struct RemoteSnapshotBridge {
     snapshot_url: String,
     chat_log_url: String,
+    telemetry_url: String,
     internal_secret: String,
     push_lock: std::sync::Arc<Mutex<()>>,
 }
@@ -285,6 +294,11 @@ impl RemoteSnapshotBridge {
         } else {
             format!("{}/chat-log", snapshot_url.trim_end_matches('/'))
         };
+        let telemetry_url = if let Some(prefix) = snapshot_url.strip_suffix("/snapshot") {
+            format!("{prefix}/telemetry")
+        } else {
+            format!("{}/telemetry", snapshot_url.trim_end_matches('/'))
+        };
         let internal_secret = std::env::var("HEAV3NS_INTERNAL_SECRET")
             .ok()
             .map(|s| s.trim().to_string())
@@ -292,6 +306,7 @@ impl RemoteSnapshotBridge {
         Some(Self {
             snapshot_url,
             chat_log_url,
+            telemetry_url,
             internal_secret,
             push_lock: std::sync::Arc::new(Mutex::new(())),
         })
@@ -378,6 +393,33 @@ impl RemoteSnapshotBridge {
                     .post(&url)
                     .header("x-heav3ns-internal-secret", &secret)
                     .json(&record)
+                    .send()
+                    .await;
+            });
+        });
+    }
+
+    fn push_telemetry_event(&self, event: TelemetrySinkEvent) {
+        let url = self.telemetry_url.clone();
+        let secret = self.internal_secret.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(6))
+                    .build()
+                else {
+                    return;
+                };
+                let _ = client
+                    .post(&url)
+                    .header("x-heav3ns-internal-secret", &secret)
+                    .json(&event)
                     .send()
                     .await;
             });
@@ -495,6 +537,16 @@ fn apply_wal_op(state: &mut LedgerState, op: WalOp) {
             if state.chat_logs.len() > MAX_CHAT_LOGS {
                 let overflow = state.chat_logs.len() - MAX_CHAT_LOGS;
                 state.chat_logs.drain(..overflow);
+            }
+        }
+        WalOp::UpsertTelemetryRollup { rollup } => {
+            state.telemetry_days.insert(rollup.day_utc.clone(), rollup);
+            while state.telemetry_days.len() > MAX_ROLLING_TELEMETRY_DAYS {
+                if let Some(oldest) = state.telemetry_days.keys().next().cloned() {
+                    state.telemetry_days.remove(&oldest);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -857,6 +909,28 @@ impl HybridGameLedger {
                     json!(record.recipient_nick),
                     json!(record.message),
                     json!(record.created_at),
+                ],
+            },
+            WalOp::UpsertTelemetryRollup { rollup } => D1MirrorBatch {
+                seq,
+                op_name: "upsert_daily_game_metrics".to_string(),
+                sql: "INSERT INTO daily_game_metrics (day_utc, registrations, logins, auth_failures, peak_ccu, sessions_started, sessions_completed, total_session_ms, town_chats, whispers, cashshop_purchases, gacha_wishes, iap_transactions, iap_revenue_cents, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) ON CONFLICT(day_utc) DO UPDATE SET registrations=excluded.registrations, logins=excluded.logins, auth_failures=excluded.auth_failures, peak_ccu=MAX(daily_game_metrics.peak_ccu, excluded.peak_ccu), sessions_started=excluded.sessions_started, sessions_completed=excluded.sessions_completed, total_session_ms=excluded.total_session_ms, town_chats=excluded.town_chats, whispers=excluded.whispers, cashshop_purchases=excluded.cashshop_purchases, gacha_wishes=excluded.gacha_wishes, iap_transactions=excluded.iap_transactions, iap_revenue_cents=excluded.iap_revenue_cents, updated_at=excluded.updated_at".to_string(),
+                params: vec![
+                    json!(rollup.day_utc),
+                    json!(rollup.registrations),
+                    json!(rollup.logins),
+                    json!(rollup.auth_failures),
+                    json!(rollup.peak_ccu),
+                    json!(rollup.sessions_started),
+                    json!(rollup.sessions_completed),
+                    json!(rollup.total_session_ms),
+                    json!(rollup.town_chats),
+                    json!(rollup.whispers),
+                    json!(rollup.cashshop_purchases),
+                    json!(rollup.gacha_wishes),
+                    json!(rollup.iap_transactions),
+                    json!(rollup.iap_revenue_cents),
+                    json!(Utc::now().to_rfc3339()),
                 ],
             },
             _ => D1MirrorBatch {
@@ -1841,5 +1915,34 @@ impl IGameLedger for HybridGameLedger {
             .take(capped)
             .cloned()
             .collect()
+    }
+
+    fn load_telemetry_rollups(&self) -> Vec<DailyTelemetryRollup> {
+        self.state.read().telemetry_days.values().cloned().collect()
+    }
+
+    fn save_telemetry_rollup(&self, rollup: DailyTelemetryRollup) -> Result<(), ServerError> {
+        self.verify_wal_ready()?;
+        {
+            let mut guard = self.state.write();
+            guard
+                .telemetry_days
+                .insert(rollup.day_utc.clone(), rollup.clone());
+            while guard.telemetry_days.len() > MAX_ROLLING_TELEMETRY_DAYS {
+                if let Some(oldest) = guard.telemetry_days.keys().next().cloned() {
+                    guard.telemetry_days.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.append_wal(&WalOp::UpsertTelemetryRollup { rollup })?;
+        Ok(())
+    }
+
+    fn ship_telemetry_sink_event(&self, event: TelemetrySinkEvent) {
+        if let Some(ref bridge) = self.remote_sync {
+            bridge.push_telemetry_event(event);
+        }
     }
 }

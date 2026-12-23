@@ -362,6 +362,10 @@ impl SettlementFinalityEngine {
                         );
                         self.settled_transactions_total
                             .fetch_add(1, Ordering::Relaxed);
+                        fabric.obs().record_cashshop_purchase(
+                            &principal.account_id,
+                            total_cost.max(0) as u64,
+                        );
                         SingleFlightOutcome::Success {
                             status_code: 200,
                             body: saved_outcome.response_body,
@@ -655,6 +659,9 @@ impl SettlementFinalityEngine {
                         );
                         self.settled_transactions_total
                             .fetch_add(1, Ordering::Relaxed);
+                        fabric
+                            .obs()
+                            .record_gacha_wish(&principal.account_id, u64::from(count));
                         SingleFlightOutcome::Success {
                             status_code: 200,
                             body: saved_outcome.response_body,
@@ -867,6 +874,11 @@ impl SettlementFinalityEngine {
                         );
                         self.settled_transactions_total
                             .fetch_add(1, Ordering::Relaxed);
+                        fabric.obs().record_iap_purchase(
+                            &principal.account_id,
+                            sku.product_id,
+                            u64::from(sku.usd_cents),
+                        );
                         SingleFlightOutcome::Success {
                             status_code: 200,
                             body: saved_outcome.response_body,
@@ -1034,6 +1046,10 @@ impl SettlementFinalityEngine {
                     Ok((_saved_profile, saved_outcome)) => {
                         self.settled_transactions_total
                             .fetch_add(1, Ordering::Relaxed);
+                        fabric.obs().record_kching_conversion(
+                            &principal.account_id,
+                            amount_kc.max(0) as u64,
+                        );
                         SingleFlightOutcome::Success {
                             status_code: 200,
                             body: saved_outcome.response_body,
