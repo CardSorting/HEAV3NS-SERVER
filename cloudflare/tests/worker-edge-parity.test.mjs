@@ -61,6 +61,7 @@ function createSqliteDoState() {
   const db = new DatabaseSync(":memory:");
   const kv = new Map();
   let alarmAt = null;
+  const acceptedSockets = [];
   const sql = {
     exec(query, ...params) {
       const trimmed = query.trim();
@@ -110,9 +111,12 @@ function createSqliteDoState() {
     waitUntil(p) {
       Promise.resolve(p).catch(() => {});
     },
-    acceptWebSocket() {},
-    getWebSockets() {
-      return [];
+    acceptWebSocket(ws, tags = []) {
+      acceptedSockets.push({ ws, tags });
+    },
+    getWebSockets(tag) {
+      if (!tag) return acceptedSockets.map((s) => s.ws);
+      return acceptedSockets.filter((s) => s.tags.includes(tag)).map((s) => s.ws);
     },
   };
 }
@@ -592,6 +596,49 @@ test("GameStreamHubDO, GameCoordinationDO, SingleFlightDO & Worker edge parity",
     // Cron triggers /internal/storage/maintenance with x-heav3ns-skip-if-stopped: 1
     await worker.scheduled({ cron: "*/1 * * * *", scheduledTime: Date.now() }, trustEnv);
     assert.equal(cronMaintenanceCalled, true);
+
+    // 8. Zenith Pass 7: GameStreamHubDO Multi-Tenant Realm Isolation, /publish-batch WS Fanout & Hibernation Ping/Pong
+    const mtHubState = createSqliteDoState();
+    const mtHub = new GameStreamHubDO(mtHubState, {});
+    const mainWsSent = [];
+    const rpWsSent = [];
+    const fakeMainWs = { send: (m) => mainWsSent.push(JSON.parse(m)), close() {} };
+    const fakeRpWs = { send: (m) => rpWsSent.push(JSON.parse(m)), close() {} };
+    mtHubState.acceptWebSocket(fakeMainWs, ["realm:elrios-main"]);
+    mtHubState.acceptWebSocket(fakeRpWs, ["realm:rp-private"]);
+
+    const mtBatch = await (
+      await mtHub.fetch(
+        new Request("http://stream.internal/publish-batch", {
+          method: "POST",
+          body: JSON.stringify({
+            realm_id: "elrios-main",
+            events: [
+              { event: "world.delta", data: { peer: "vael", x: 100 } },
+              { event: "world.delta", data: { peer: "astrid", x: 200 } },
+            ],
+          }),
+        })
+      )
+    ).json();
+    assert.equal(mtBatch.ok, true);
+    assert.equal(mtBatch.count, 2);
+    assert.equal(mainWsSent.length, 1, "elrios-main WS must receive batched stream_batch frame");
+    assert.equal(mainWsSent[0].type, "stream_batch");
+    assert.equal(mainWsSent[0].events.length, 2);
+    assert.equal(rpWsSent.length, 0, "ADR-0009 isolation: rp-private WS must NEVER receive elrios-main events");
+
+    // WebSocket Hibernation ping -> pong
+    await mtHub.webSocketMessage(fakeRpWs, JSON.stringify({ type: "ping", ts: 4242 }));
+    assert.equal(rpWsSent.length, 1);
+    assert.equal(rpWsSent[0].type, "pong");
+    assert.equal(rpWsSent[0].ts, 4242);
+
+    // Verify stats expose batches_published & keepalives_sent
+    const mtStats = await (await mtHub.fetch(new Request("http://stream.internal/stats"))).json();
+    assert.equal(mtStats.batches_published, 1);
+    assert.equal(mtStats.ws_subscribers, 2);
+    assert.equal(typeof mtStats.keepalives_sent, "number");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::core::lifecycle_gate::OperationalMode;
+use crate::core::world_instance::RealmStatus;
 use crate::core::HeavensGameFabric;
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::types::AccountStatus;
@@ -48,6 +49,12 @@ pub struct UpdateContainmentPayload {
 #[derive(Debug, Deserialize)]
 pub struct DlqReplayPayload {
     pub job_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RealmQuarantinePayload {
+    pub status: RealmStatus,
+    pub reason: Option<String>,
 }
 
 pub async fn security_telemetry(
@@ -140,6 +147,7 @@ pub async fn infra_telemetry(
         "game_runtime": {
             "active_presence": fabric.list_presence(None).len(),
             "world_instances_online": fabric.world_hub().total_online(),
+            "world_sync": fabric.world_hub().telemetry(),
             "active_udp_peers": fabric.udp_relay().active_peer_count(),
             "stream_topics": fabric.stream_hub().active_topics(),
             "pvp_queue_depth": pvp_depth,
@@ -380,4 +388,38 @@ pub async fn internal_storage_maintenance(
     }
     let report = fabric.run_full_sweep(false);
     json_ok(json!({ "ok": true, "sweep": report }))
+}
+
+/// Multi-tenant Realm Quarantine / Recovery (`POST /v1/admin/realms/:realm_id/quarantine`, `ADR-0009`).
+/// Quarantining a single realm bumps its `generation_epoch` and disconnects ONLY that realm's live sockets.
+pub async fn set_realm_quarantine(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    Path(realm_id): Path<String>,
+    Json(req): Json<RealmQuarantinePayload>,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    match req.status {
+        RealmStatus::Quarantined => {
+            let (realm, evicted_peers) = fabric.world_hub().quarantine_realm(
+                &realm_id,
+                req.reason.as_deref().unwrap_or("operator_quarantine"),
+            );
+            json_ok(json!({
+                "ok": true,
+                "realm": realm,
+                "evicted_peers": evicted_peers,
+            }))
+        }
+        RealmStatus::Active => {
+            let realm = fabric.world_hub().recover_realm(&realm_id);
+            json_ok(json!({
+                "ok": true,
+                "realm": realm,
+                "evicted_peers": 0,
+            }))
+        }
+    }
 }

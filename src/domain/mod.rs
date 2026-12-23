@@ -10,6 +10,7 @@ pub mod queue;
 pub mod settlement;
 pub mod types;
 pub mod workload;
+pub mod world_sync;
 
 pub use economics::*;
 pub use error::ServerError;
@@ -18,3 +19,4 @@ pub use queue::*;
 pub use settlement::*;
 pub use types::*;
 pub use workload::*;
+pub use world_sync::*;

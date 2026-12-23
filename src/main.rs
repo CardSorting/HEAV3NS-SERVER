@@ -4,10 +4,12 @@
 //! and graceful `SIGINT`/`SIGTERM` shutdown drain.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use heav3ns_server::api::build_router;
 use heav3ns_server::core::lifecycle_gate::OperationalMode;
+use heav3ns_server::core::world_instance::WorldInstanceHub;
 use heav3ns_server::{build_fabric, ServerRuntimeConfig};
 
 struct CliServeConfig {
@@ -137,6 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_server(cfg: CliServeConfig) -> Result<(), Box<dyn std::error::Error>> {
     let fabric = build_fabric(cfg.runtime_cfg)?;
+    WorldInstanceHub::ensure_tick_loop(Arc::clone(fabric.world_hub()));
     let reconciler_fabric = fabric.clone();
     let reconciler_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
