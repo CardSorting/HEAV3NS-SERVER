@@ -1,0 +1,39 @@
+{
+  "project": "heav3ns-server",
+  "architecture": "Joy-Zoning v10 + DDD",
+  "description": "HEAV3NS Online Game Service mirroring GALXAI infrastructure patterns for HEAV3NS-CLIENT.",
+  "layers": {
+    "domain": ["src/domain"],
+    "core": ["src/core", "src/lib.rs"],
+    "infrastructure": ["src/infrastructure", "Cargo.toml", "cloudflare", "Dockerfile"],
+    "plumbing": ["src/plumbing"],
+    "ui": [
+      "src/ui",
+      "src/api.rs",
+      "src/main.rs",
+      "bin",
+      "tests",
+      "docs",
+      "README.md",
+      "AGENTS.md",
+      "CHANGELOG.md",
+      "SECURITY.md"
+    ]
+  },
+  "exclude": [
+    "target",
+    ".git",
+    "node_modules",
+    "Cargo.lock",
+    ".joy-state",
+    ".heav3ns-local",
+    ".wrangler"
+  ],
+  "compositionRoots": [
+    "src/main.rs",
+    "src/lib.rs",
+    "tests/acceptance.rs",
+    "bin/joy-check.mjs",
+    "bin/docs-check.mjs"
+  ]
+}

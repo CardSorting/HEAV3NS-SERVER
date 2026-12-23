@@ -1,0 +1,84 @@
+# [LAYER: INFRASTRUCTURE]
+name = "heav3ns-edge-fabric"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+[vars]
+HEAV3NS_RUNTIME = "heav3ns-native"
+HEAV3NS_PUBLIC_BASE_URL = "https://api.heav3ns.example"
+HEAV3NS_CORS_ORIGINS = "https://play.heav3ns.example,https://heav3ns-client.pages.dev"
+HEAV3NS_PUBLIC_ASSET_BASE_URL = "https://api.heav3ns.example/v1/assets"
+HEAV3NS_TRUST_FORWARDED_HOST = "1"
+
+# Cloudflare D1: Authoritative Game Control-Plane Ledger & Transactional Outbox
+[[d1_databases]]
+binding = "DB"
+database_name = "heav3ns-ledger"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"
+
+# Cloudflare R2: Strictly separated private artifacts vs public content-addressed game CDN assets
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "heav3ns-r2-private"
+
+[[r2_buckets]]
+binding = "PUBLIC_ASSETS"
+bucket_name = "heav3ns-r2-public"
+
+# Cloudflare KV: Edge Session Token Verification Cache
+[[kv_namespaces]]
+binding = "TOKEN_CACHE"
+id = "00000000000000000000000000000001"
+
+# Cloudflare Queues: Async Game Event Dispatch + Dead-Letter Queue
+[[queues.producers]]
+binding = "DISPATCH_QUEUE"
+queue = "heav3ns-dispatch-queue"
+
+[[queues.consumers]]
+queue = "heav3ns-dispatch-queue"
+max_batch_size = 10
+max_batch_timeout = 1
+max_retries = 3
+dead_letter_queue = "heav3ns-dispatch-dlq"
+
+# Cloudflare Durable Objects: Live SSE/WS Stream Hub, Single-Flight, Linearizable Coordination & Container
+[[durable_objects.bindings]]
+name = "STREAM_HUB"
+class_name = "GameStreamHubDO"
+
+[[durable_objects.bindings]]
+name = "SINGLE_FLIGHT"
+class_name = "SingleFlightDO"
+
+[[durable_objects.bindings]]
+name = "GAME_COORDINATION"
+class_name = "GameCoordinationDO"
+
+[[durable_objects.bindings]]
+name = "HEAV3NS_CONTAINER"
+class_name = "Heav3nsContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameStreamHubDO", "SingleFlightDO", "GameCoordinationDO", "Heav3nsContainer"]
+
+# Cloudflare Containers: Runs Rust `heav3ns-server serve` native game backend
+[[containers]]
+class_name = "Heav3nsContainer"
+image = "../Dockerfile"
+max_instances = 16
+instance_type = "standard-1"
+
+# Cloudflare Cron Trigger: Outbox Sweeper & Stale Session/Matchmaking Reconciliation
+[triggers]
+crons = ["*/1 * * * *"]

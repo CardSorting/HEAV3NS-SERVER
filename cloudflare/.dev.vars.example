@@ -1,0 +1,3 @@
+HEAV3NS_INTERNAL_SECRET=heav3ns-local-dev-internal-secret
+HEAV3NS_MASTER_SECRET=heav3ns-local-dev-master-secret-32b
+HEAV3NS_ADMIN_KEY=heav3ns-local-dev-admin-key

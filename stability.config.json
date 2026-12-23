@@ -1,0 +1,87 @@
+{
+  "version": "1.0.0",
+  "theme": "strict",
+  "scanAgentConfig": true,
+  "layers": {
+    "domain": {
+      "optimalLogicDensity": 0.15,
+      "maxIOEntropy": 0.0,
+      "maxComplexity": 5000,
+      "paths": [
+        "src/domain"
+      ]
+    },
+    "core": {
+      "optimalLogicDensity": 0.05,
+      "maxIOEntropy": 0.0,
+      "maxComplexity": 3000,
+      "paths": [
+        "src/core",
+        "src/lib.rs"
+      ]
+    },
+    "infrastructure": {
+      "optimalLogicDensity": 0.05,
+      "maxIOEntropy": 1.0,
+      "maxComplexity": 10000,
+      "paths": [
+        "src/infrastructure",
+        "Cargo.toml",
+        "cloudflare",
+        "Dockerfile"
+      ]
+    },
+    "plumbing": {
+      "optimalLogicDensity": 0.0,
+      "maxIOEntropy": 0.0,
+      "maxComplexity": 500,
+      "paths": [
+        "src/plumbing"
+      ]
+    },
+    "ui": {
+      "optimalLogicDensity": 0.0,
+      "maxIOEntropy": 1.0,
+      "maxComplexity": 15000,
+      "paths": [
+        "src/ui",
+        "src/api.rs",
+        "src/main.rs",
+        "bin",
+        "tests",
+        "docs",
+        "README.md",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "SECURITY.md"
+      ]
+    }
+  },
+  "global": {
+    "maxPathDepth": 4,
+    "maxRelativeImportDepth": 3,
+    "integrityAlertThreshold": 0.7,
+    "fileSizeTiers": {
+      "fatModuleWarning": 800,
+      "tier1Max": 1000,
+      "tier2Max": 1500,
+      "hardSimplicityCap": 2500
+    }
+  },
+  "compositionRoots": [
+    "src/main.rs",
+    "src/lib.rs",
+    "tests/acceptance.rs",
+    "bin/joy-check.mjs",
+    "bin/docs-check.mjs"
+  ],
+  "exclude": [
+    "target",
+    ".git",
+    "node_modules",
+    "Cargo.lock",
+    ".joy-state",
+    ".heav3ns-local",
+    ".wrangler"
+  ]
+}

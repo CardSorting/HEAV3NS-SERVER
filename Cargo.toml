@@ -1,0 +1,51 @@
+# [LAYER: INFRASTRUCTURE]
+[package]
+name = "heav3ns-server"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "HEAV3NS Online Game Service — Joyzoned 5-layer Rust & Cloudflare Edge Backend for HEAV3NS-CLIENT"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = { version = "0.7", features = ["ws"] }
+tower = { version = "0.4", features = ["util"] }
+uuid = { version = "=1.16.0", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+sha2 = "0.10"
+hmac = "0.12"
+md-5 = "0.10"
+des = "0.8"
+cbc = "0.1"
+flate2 = "1"
+hex = "0.4"
+base64 = "0.22"
+thiserror = "1"
+async-stream = "0.3"
+futures-util = "0.3"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio-tungstenite = "0.24"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3

@@ -1,0 +1,40 @@
+{
+  "name": "heav3ns-server",
+  "version": "0.1.0",
+  "description": "HEAV3NS Online Game Service mirroring GALXAI infrastructure patterns for HEAV3NS-CLIENT.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "fmt:check": "cargo fmt --all -- --check",
+    "test": "cargo test",
+    "lint:clippy": "cargo clippy --all-targets --no-deps -- -D warnings",
+    "joy-check": "node bin/joy-check.mjs . --theme strict",
+    "security:check": "node bin/security-policy-check.mjs",
+    "doctor:workspace": "node bin/workspace-doctor.mjs",
+    "docs:check": "node bin/docs-check.mjs .",
+    "verify:worker": "node bin/verify-worker.mjs",
+    "d1:parity": "node bin/d1-sql-parity.mjs",
+    "chaos:bounce-house": "node bin/bounce-house-chaos.mjs",
+    "preflight": "node bin/deploy-preflight.mjs",
+    "verify:quick": "node bin/verify-parallel.mjs --mode=quick",
+    "verify": "node bin/verify-parallel.mjs --mode=verify",
+    "verify:all": "node bin/verify-parallel.mjs --mode=all",
+    "dev:local": "node bin/local-dev.mjs",
+    "dev:local:worker": "node bin/local-dev.mjs --with-worker",
+    "deploy": "node bin/deploy.mjs all",
+    "deploy:worker": "node bin/deploy.mjs worker",
+    "clean:local": "rm -rf .heav3ns-local .joy-state"
+  },
+  "keywords": [
+    "joyzoning",
+    "heav3ns",
+    "elsword",
+    "cloudflare-workers",
+    "durable-objects",
+    "rust"
+  ],
+  "author": "HEAV3NS",
+  "license": "Apache-2.0"
+}

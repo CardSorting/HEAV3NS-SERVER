@@ -1,0 +1,63 @@
+# [LAYER: INFRASTRUCTURE]
+# Local Wrangler configuration (`wrangler dev --local --config wrangler.local.toml`)
+name = "heav3ns-edge-fabric-local"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+HEAV3NS_RUNTIME = "heav3ns-native"
+LOCAL_CONTAINER_URL = "http://127.0.0.1:8080"
+HEAV3NS_PUBLIC_BASE_URL = "http://127.0.0.1:8787"
+HEAV3NS_CORS_ORIGINS = "http://127.0.0.1:5178,http://localhost:5178,http://127.0.0.1:8787"
+HEAV3NS_PUBLIC_ASSET_BASE_URL = "http://127.0.0.1:8787/v1/assets"
+HEAV3NS_TRUST_FORWARDED_HOST = "1"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "heav3ns-ledger-local"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "heav3ns-r2-private-local"
+
+[[r2_buckets]]
+binding = "PUBLIC_ASSETS"
+bucket_name = "heav3ns-r2-public-local"
+
+[[kv_namespaces]]
+binding = "TOKEN_CACHE"
+id = "00000000000000000000000000000000"
+
+[[queues.producers]]
+binding = "DISPATCH_QUEUE"
+queue = "heav3ns-dispatch-queue-local"
+
+[[queues.consumers]]
+queue = "heav3ns-dispatch-queue-local"
+max_batch_size = 10
+max_batch_timeout = 1
+max_retries = 3
+dead_letter_queue = "heav3ns-dispatch-dlq-local"
+
+[[durable_objects.bindings]]
+name = "STREAM_HUB"
+class_name = "GameStreamHubDO"
+
+[[durable_objects.bindings]]
+name = "SINGLE_FLIGHT"
+class_name = "SingleFlightDO"
+
+[[durable_objects.bindings]]
+name = "GAME_COORDINATION"
+class_name = "GameCoordinationDO"
+
+[[durable_objects.bindings]]
+name = "HEAV3NS_CONTAINER"
+class_name = "Heav3nsContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameStreamHubDO", "SingleFlightDO", "GameCoordinationDO", "Heav3nsContainer"]

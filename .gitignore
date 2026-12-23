@@ -1,0 +1,9 @@
+target/
+node_modules/
+.heav3ns-local/
+.joy-state/
+.wrangler/
+.env
+cloudflare/.dev.vars
+*.log
+.DS_Store
