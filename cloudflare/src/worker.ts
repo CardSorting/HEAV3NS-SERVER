@@ -254,9 +254,11 @@ async function handlePublicAssetFromR2(request: Request, env: Env, key: string):
 }
 
 function selectContainerStub(env: Env, pathname: string): DurableObjectStub {
-  // Preserve stateful affinity for real-time KNC/UDP tunnels & matchmaking on primary shard
+  // Preserve stateful affinity for real-time Shared-World Town WS, KNC/UDP tunnels & matchmaking on primary shard
   let shard = "primary";
-  if (pathname.startsWith("/v1/profile") || pathname.startsWith("/v1/roster")) {
+  if (pathname.startsWith("/v1/world/") || pathname.startsWith("/v1/worlds/")) {
+    shard = "primary";
+  } else if (pathname.startsWith("/v1/profile") || pathname.startsWith("/v1/roster")) {
     shard = `profile-${fnv1a32(pathname) % 4}`;
   } else if (pathname.startsWith("/v1/guilds") || pathname.startsWith("/v1/sparring")) {
     shard = "social-0";

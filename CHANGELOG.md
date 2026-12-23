@@ -3,6 +3,8 @@
 
 ## Unreleased
 
+- **Live Shared-World MMORPG Town Multiplayer (`WorldInstanceHub`, `WS /v1/world/ws/:world_slug`, `GET /v1/worlds/instances`):**
+  - Implemented sharded per-town/world instance rooms (`src/core/world_instance.rs`, `src/ui/routes_world.rs`) with automatic `ch-1..ch-N` overflow channeling (`64` players/channel), instant `world_snapshot` + real-time `player_join`/`player_leave`/`player_move`/`player_appearance`/`world_chat` fanout, atomic zero-reconnect `zone_transfer` across towns, `SessionContextBridge` `CloseFrame 4001` containment eviction, Cloudflare `primary` shard affinity, and multi-player proof in `tests/shared_world_town_sync_suite.rs`.
 - **Zenith Pass 5 — Full GALXAI Infrastructure Parity (`ADR-0006`, `PB-001`):**
   - Added `src/plumbing/adaptive_codec.rs` (`CompressionProfile`, `DecompressionBudget` bomb protection, O(1) Shannon entropy pre-screener, and O(1)-RAM `GSTR\x01` 64 KiB block-framed streaming codec with per-block CRC32 & SHA-256).
   - Implemented zero-silent-loss `D1MirrorDispatcher` (`src/infrastructure/d1_mirror.rs`) with transient/permanent error classification, bounded `4,096` dead-letter ring, `d1_mirror_lag` tracking, and strict FIFO `replay_unresolved()`; added `ADR-0004` conditional `put_if_absent` immutable match event segments & SHA-256 `MatchResultManifest` persistence in `HybridAssetStore`; wired outbound Cloudflare `GameStreamHubDO` HTTP forwarding in `HybridStreamHub`.

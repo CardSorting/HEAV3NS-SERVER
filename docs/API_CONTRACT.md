@@ -30,3 +30,4 @@
 
 - **`WS /v1/tcp-tunnel/:port`**: Full KNC DES-CBC + HMAC-MD5-80 session (`0x0001` SA handshake, `0x001a`/`0x001b`, `0x001e`/`0x001f`, `0x0022`/`0x0023`, `0x0024`/`0x0025`, `0x0028`/`0x0029`/`0x002a`, `0x0231`–`0x0234`, `0x0088`–`0x008a` multi-client chat broadcast, `0x036f`/`0x0370`/`0x0379` BattleField).
 - **`WS /v1/udp-tunnel/:port`**: Full `CKTDNUDP` & `KLBSUdpEcho` binary datagram relay (`0x12`→`0x13`, `0x03`→`0x04`, `0x0e`→`0x0f`, `0x10` broadcast, `0x06` send-to-peer, `0x14`→`0x15` virtual peer ping).
+- **`WS /v1/world/ws/:world_slug`** & **`GET /v1/worlds/instances`**: Live MMORPG Shared-World Town Multiplayer WebSocket (`world_snapshot`, `player_join`, `player_leave`, 15–20 Hz `player_move`, `player_appearance`, `world_chat`, atomic zero-reconnect `zone_transfer`, automatic `ch-1..ch-N` 64-player overflow channeling, and `SessionContextBridge` `CloseFrame 4001` containment eviction).

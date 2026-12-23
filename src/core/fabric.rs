@@ -21,6 +21,7 @@ use crate::core::session_bridge::{SessionContextBridge, SessionTerminationReport
 use crate::core::settlement::SettlementFinalityEngine;
 use crate::core::udp_relay::UdpRelayCoordinator;
 use crate::core::workload_isolation::WorkloadIsolationEngine;
+use crate::core::world_instance::WorldInstanceHub;
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::error::ServerError;
 use crate::domain::interfaces::{
@@ -48,6 +49,7 @@ pub struct HeavensGameFabric {
     telemetry: Arc<SecurityTelemetryHub>,
     matchmaking: Arc<MatchmakingCoordinator>,
     udp_relay: Arc<UdpRelayCoordinator>,
+    world_hub: Arc<WorldInstanceHub>,
     workload: Arc<WorkloadIsolationEngine>,
     lifecycle_gate: Arc<RuntimeLifecycleGate>,
     economics: Arc<EconomicContainmentController>,
@@ -90,6 +92,7 @@ impl HeavensGameFabric {
             telemetry: Arc::new(SecurityTelemetryHub::new()),
             matchmaking: Arc::new(MatchmakingCoordinator::new()),
             udp_relay: Arc::new(UdpRelayCoordinator::new()),
+            world_hub: Arc::new(WorldInstanceHub::new()),
             workload: Arc::new(WorkloadIsolationEngine::new()),
             lifecycle_gate: Arc::new(RuntimeLifecycleGate::new()),
             economics,
@@ -180,7 +183,7 @@ impl HeavensGameFabric {
             let before = guard.len();
             guard.retain(|_, v| v.account_id != account_id);
             before.saturating_sub(guard.len())
-        };
+        } + self.world_hub.evict_account(account_id);
 
         let mut cancelled_pvp_tickets = 0usize;
         let mut cancelled_dungeon_tickets = 0usize;
@@ -258,6 +261,9 @@ impl HeavensGameFabric {
     }
     pub fn udp_relay(&self) -> &Arc<UdpRelayCoordinator> {
         &self.udp_relay
+    }
+    pub fn world_hub(&self) -> &Arc<WorldInstanceHub> {
+        &self.world_hub
     }
     pub fn subscribe_knc_chat(&self) -> broadcast::Receiver<ChatMessageRecord> {
         self.knc_chat_tx.subscribe()

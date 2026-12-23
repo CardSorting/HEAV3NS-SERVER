@@ -15,5 +15,6 @@ pub mod session_bridge;
 pub mod settlement;
 pub mod udp_relay;
 pub mod workload_isolation;
+pub mod world_instance;
 
 pub use fabric::HeavensGameFabric;

@@ -12,4 +12,5 @@ pub mod routes_matchmaking;
 pub mod routes_profile;
 pub mod routes_social;
 pub mod routes_tunnels;
+pub mod routes_world;
 pub mod workload_guard;

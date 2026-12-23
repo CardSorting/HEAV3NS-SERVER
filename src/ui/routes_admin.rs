@@ -139,6 +139,7 @@ pub async fn infra_telemetry(
         },
         "game_runtime": {
             "active_presence": fabric.list_presence(None).len(),
+            "world_instances_online": fabric.world_hub().total_online(),
             "active_udp_peers": fabric.udp_relay().active_peer_count(),
             "stream_topics": fabric.stream_hub().active_topics(),
             "pvp_queue_depth": pvp_depth,

@@ -9,7 +9,7 @@ use crate::core::HeavensGameFabric;
 use crate::ui::middleware::security_and_cors_middleware;
 use crate::ui::{
     routes_admin, routes_assets, routes_auth, routes_health, routes_matchmaking, routes_profile,
-    routes_social, routes_tunnels,
+    routes_social, routes_tunnels, routes_world,
 };
 
 pub fn build_router(fabric: HeavensGameFabric) -> Router {
@@ -114,9 +114,17 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             "/v1/dungeon/queue/:unit_uid",
             get(routes_matchmaking::dungeon_poll),
         )
-        // Live KNC TCP & CKTDNUDP WebSocket tunnels
+        // Live KNC TCP, CKTDNUDP & Shared-World Town Instance WebSocket tunnels
         .route("/v1/tcp-tunnel/:port", get(routes_tunnels::tcp_tunnel_ws))
         .route("/v1/udp-tunnel/:port", get(routes_tunnels::udp_tunnel_ws))
+        .route(
+            "/v1/world/ws/:world_slug",
+            get(routes_world::world_instance_ws),
+        )
+        .route(
+            "/v1/worlds/instances",
+            get(routes_world::list_world_instances),
+        )
         // Content-addressed public CDN assets
         .route("/v1/assets/*path", get(routes_assets::get_public_asset))
         .route(
