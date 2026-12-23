@@ -3,6 +3,8 @@
 
 ## Unreleased
 
+- **Cloudflare R2 Durable Ledger Snapshot Persistence Across Container Sleeps (`src/infrastructure/ledger.rs`, `cloudflare/src/worker.ts`):**
+  - Added internal-secret-authenticated `GET/PUT /internal/persistence/snapshot` endpoints on `heav3ns-edge-fabric` backed by private R2 `ARTIFACTS` (`heav3ns-r2-private`, key `ledger/heav3ns_ledger.snapshot.json`) and wired `HybridGameLedger`'s `RemoteSnapshotBridge` to automatically hydrate the CRC32-verified snapshot on cold container boot and persist updated snapshots on every WAL mutation so accounts, Bearer sessions, profiles, and IAP balances survive Cloudflare Container idle sleeps and redeploys.
 - **Mobile Packaging, Dual-Store IAP Settlement & Store Compliance (`ADR-0008`):**
   - Added canonical 7-SKU cross-platform catalog (`src/domain/iap.rs`), `IIapReceiptVerifier` domain interface, and fail-closed `StoreIapVerifier` (`src/infrastructure/iap_verifier.rs`) verifying Apple StoreKit 2 JWS, App Store Server Notifications V2, Google Play Billing Library v7 (`purchases.products.get` + `:consume` + `202` pending), and Google RTDN Pub/Sub webhooks, with `ServerRuntimeConfig.allow_sandbox_iap` defaulting to `false` in production.
   - Added exactly-once WAL settlement `settle_iap_grant` (First-Time `2x` Bonus + 30d Astral Blessing stacking up to 180d), atomic 1:1 `POST /v1/economy/convert-kc` (`K-Ching -> Astrals`), idempotent refund clawback with negative-balance `AccountStatus::Frozen` + session eviction, and Apple Guideline `5.1.1(v)` self-service `DELETE /v1/auth/account` (`src/core/{fabric,settlement}.rs`, `src/ui/{routes_iap,routes_auth,middleware}.rs`).

@@ -247,10 +247,110 @@ impl Default for WalMetrics {
 }
 
 #[derive(Clone)]
+struct RemoteSnapshotBridge {
+    snapshot_url: String,
+    internal_secret: String,
+    push_lock: std::sync::Arc<Mutex<()>>,
+}
+
+impl RemoteSnapshotBridge {
+    fn from_env() -> Option<Self> {
+        let cf_mode = std::env::var("HEAV3NS_CLOUDFLARE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+            .unwrap_or(false);
+        let force_url = std::env::var("HEAV3NS_SNAPSHOT_SYNC_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let base_url = force_url.or_else(|| {
+            if !cf_mode {
+                return None;
+            }
+            std::env::var("HEAV3NS_CF_COORDINATION_URL")
+                .or_else(|_| std::env::var("HEAV3NS_PUBLIC_BASE_URL"))
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .map(|b| format!("{b}/internal/persistence/snapshot"))
+        })?;
+        let internal_secret = std::env::var("HEAV3NS_INTERNAL_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        Some(Self {
+            snapshot_url: base_url,
+            internal_secret,
+            push_lock: std::sync::Arc::new(Mutex::new(())),
+        })
+    }
+
+    fn fetch_snapshot_bytes(&self) -> Option<Vec<u8>> {
+        let url = self.snapshot_url.clone();
+        let secret = self.internal_secret.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .ok()?;
+                let resp = client
+                    .get(&url)
+                    .header("x-heav3ns-internal-secret", &secret)
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                resp.bytes().await.ok().map(|b| b.to_vec())
+            })
+        })
+        .join()
+        .ok()
+        .flatten()
+    }
+
+    fn push_snapshot_bytes(&self, bytes: Vec<u8>) {
+        let _guard = self.push_lock.lock();
+        let url = self.snapshot_url.clone();
+        let secret = self.internal_secret.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(8))
+                    .build()
+                else {
+                    return;
+                };
+                let _ = client
+                    .put(&url)
+                    .header("x-heav3ns-internal-secret", &secret)
+                    .header("content-type", "application/json")
+                    .body(bytes)
+                    .send()
+                    .await;
+            });
+        })
+        .join();
+    }
+}
+
+#[derive(Clone)]
 pub struct HybridGameLedger {
     state: SharedState<LedgerState>,
     wal_metrics: std::sync::Arc<Mutex<WalMetrics>>,
     d1_mirror: std::sync::Arc<D1MirrorDispatcher>,
+    remote_sync: Option<RemoteSnapshotBridge>,
     data_dir: Option<PathBuf>,
     backend_name: &'static str,
 }
@@ -365,6 +465,7 @@ impl HybridGameLedger {
             state: SharedState::new(initial),
             wal_metrics: std::sync::Arc::new(Mutex::new(WalMetrics::default())),
             d1_mirror: std::sync::Arc::new(D1MirrorDispatcher::disabled()),
+            remote_sync: None,
             data_dir: None,
             backend_name: "memory",
         }
@@ -381,7 +482,20 @@ impl HybridGameLedger {
         fs::create_dir_all(&dir_path)
             .map_err(|e| ServerError::Storage(format!("failed creating ledger dir: {e}")))?;
 
+        let remote_sync = RemoteSnapshotBridge::from_env();
         let snap_path = dir_path.join("heav3ns_ledger.json");
+        // Hydrate durable R2 snapshot on cold Cloudflare Container boot (survives container sleep!)
+        if !snap_path.exists() {
+            if let Some(ref bridge) = remote_sync {
+                if let Some(raw_bytes) = bridge.fetch_snapshot_bytes() {
+                    if let Ok(env) = serde_json::from_slice::<PersistedEnvelope>(&raw_bytes) {
+                        if crc32_ieee(env.payload_json.as_bytes()) == env.crc32 {
+                            let _ = fs::write(&snap_path, &raw_bytes);
+                        }
+                    }
+                }
+            }
+        }
         let mut metrics = WalMetrics::default();
 
         // REPORT-030: Load explicit generation manifest (fail closed if corrupt) and clean up any
@@ -526,12 +640,18 @@ impl HybridGameLedger {
             write_generation_manifest(&dir_path, &init_manifest)?;
         }
 
+        let backend_name = if remote_sync.is_some() {
+            "cloudflare-r2-durable-wal"
+        } else {
+            "local-wal-durable"
+        };
         let ledger = Self {
             state: SharedState::new(state),
             wal_metrics: std::sync::Arc::new(Mutex::new(metrics)),
             d1_mirror: std::sync::Arc::new(D1MirrorDispatcher::from_env()),
+            remote_sync,
             data_dir: Some(dir_path),
-            backend_name: "local-wal-durable",
+            backend_name,
         };
         if !snap_path.exists() {
             ledger.write_initial_snapshot()?;
@@ -729,7 +849,35 @@ impl HybridGameLedger {
         if should_compact {
             self.compact_checkpoint()?;
         }
+        self.push_remote_snapshot_if_enabled();
         Ok(())
+    }
+
+    fn push_remote_snapshot_if_enabled(&self) {
+        let Some(ref bridge) = self.remote_sync else {
+            return;
+        };
+        let payload_json = {
+            let guard = self.state.read();
+            match serde_json::to_string(&*guard) {
+                Ok(s) => s,
+                Err(_) => return,
+            }
+        };
+        let (generation, wal_seq) = {
+            let m = self.wal_metrics.lock();
+            (m.generation, m.seq)
+        };
+        let env = PersistedEnvelope {
+            version: 2,
+            generation,
+            wal_seq,
+            crc32: crc32_ieee(payload_json.as_bytes()),
+            payload_json,
+        };
+        if let Ok(encoded) = serde_json::to_vec(&env) {
+            bridge.push_snapshot_bytes(encoded);
+        }
     }
 
     /// REPORT-030 Two-Phase Generation Switch Compaction:

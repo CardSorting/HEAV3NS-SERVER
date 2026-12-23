@@ -13,16 +13,22 @@ head_sampling_rate = 0.1
 
 [vars]
 HEAV3NS_RUNTIME = "heav3ns-native"
-HEAV3NS_PUBLIC_BASE_URL = "https://api.heav3ns.example"
-HEAV3NS_CORS_ORIGINS = "https://play.heav3ns.example,https://heav3ns-client.pages.dev"
-HEAV3NS_PUBLIC_ASSET_BASE_URL = "https://api.heav3ns.example/v1/assets"
+CLOUDFLARE_ACCOUNT_ID = "33f8b2564698c222880cbad3e42decad"
+CLOUDFLARE_D1_DATABASE_ID = "b3ca070c-f822-4554-945e-824d604665a8"
+HEAV3NS_PUBLIC_BASE_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev"
+HEAV3NS_CORS_ORIGINS = "https://heav3ns-client.notsosuper688651.workers.dev,https://heav3ns-client.pages.dev,capacitor://localhost,https://localhost"
+HEAV3NS_PUBLIC_ASSET_BASE_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev/v1/assets"
+HEAV3NS_CF_STREAM_HUB_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev"
+HEAV3NS_CF_COORDINATION_URL = "https://heav3ns-edge-fabric.notsosuper688651.workers.dev"
+HEAV3NS_APPLE_BUNDLE_ID = "com.heav3ns.app"
+HEAV3NS_GOOGLE_PACKAGE_NAME = "com.heav3ns.app"
 HEAV3NS_TRUST_FORWARDED_HOST = "1"
 
 # Cloudflare D1: Authoritative Game Control-Plane Ledger & Transactional Outbox
 [[d1_databases]]
 binding = "DB"
 database_name = "heav3ns-ledger"
-database_id = "00000000-0000-0000-0000-000000000001"
+database_id = "b3ca070c-f822-4554-945e-824d604665a8"
 migrations_dir = "migrations"
 
 # Cloudflare R2: Strictly separated private artifacts vs public content-addressed game CDN assets
@@ -37,7 +43,7 @@ bucket_name = "heav3ns-r2-public"
 # Cloudflare KV: Edge Session Token Verification Cache
 [[kv_namespaces]]
 binding = "TOKEN_CACHE"
-id = "00000000000000000000000000000001"
+id = "5833df8d44b348e3aab7a37d018fc201"
 
 # Cloudflare Queues: Async Game Event Dispatch + Dead-Letter Queue
 [[queues.producers]]

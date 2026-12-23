@@ -102,8 +102,42 @@ export class Heav3nsContainer {
     this.env = env;
   }
 
+  private buildForwardedRequest(request: Request): Request {
+    const incoming = new URL(request.url);
+    const fwdHeaders = new Headers(request.headers);
+    fwdHeaders.delete("x-heav3ns-skip-if-stopped");
+    if (!this.env.LOCAL_CONTAINER_URL || !fwdHeaders.has("x-forwarded-host")) {
+      fwdHeaders.set("x-forwarded-host", incoming.host);
+    }
+    if (!this.env.LOCAL_CONTAINER_URL || !fwdHeaders.has("x-forwarded-proto")) {
+      fwdHeaders.set("x-forwarded-proto", incoming.protocol.replace(/:$/, "") || "https");
+    }
+    const targetUrl = new URL(incoming.toString());
+    targetUrl.protocol = "http:";
+    const isWs = (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
+    if (isWs) {
+      return new Request(targetUrl.toString(), {
+        method: request.method,
+        headers: fwdHeaders,
+      });
+    }
+    const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    const init: RequestInit & { duplex?: "half" } = {
+      method: request.method,
+      headers: fwdHeaders,
+      body: hasBody ? request.body : undefined,
+      redirect: "manual",
+    };
+    if (hasBody && request.body) {
+      init.duplex = "half";
+    }
+    return new Request(targetUrl.toString(), init);
+  }
+
   private async ensureBooted(): Promise<ContainerTcpPort> {
-    if (this.ready && this.tcpPort) return this.tcpPort;
+    if (this.ready && this.tcpPort && this.state.container?.running) return this.tcpPort;
+    this.ready = false;
+    this.tcpPort = null;
     if (!this.bootPromise) {
       this.bootPromise = (async () => {
         const container = this.state.container;
@@ -115,19 +149,35 @@ export class Heav3nsContainer {
             HEAV3NS_BIND: "0.0.0.0:8080",
             HEAV3NS_CLOUDFLARE: "1",
           };
-          if (this.env.HEAV3NS_INTERNAL_SECRET) {
-            envVars.HEAV3NS_INTERNAL_SECRET = this.env.HEAV3NS_INTERNAL_SECRET;
+          for (const key of [
+            "HEAV3NS_INTERNAL_SECRET",
+            "HEAV3NS_MASTER_SECRET",
+            "HEAV3NS_ADMIN_KEY",
+            "HEAV3NS_PUBLIC_BASE_URL",
+            "HEAV3NS_PUBLIC_ASSET_BASE_URL",
+            "HEAV3NS_CORS_ORIGINS",
+            "HEAV3NS_CF_STREAM_HUB_URL",
+            "HEAV3NS_CF_COORDINATION_URL",
+            "HEAV3NS_TRUST_FORWARDED_HOST",
+            "HEAV3NS_APPLE_BUNDLE_ID",
+            "HEAV3NS_GOOGLE_PACKAGE_NAME",
+            "HEAV3NS_GOOGLE_PLAY_ACCESS_TOKEN",
+            "HEAV3NS_IAP_ALLOW_SANDBOX",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "CLOUDFLARE_D1_DATABASE_ID",
+          ] as const) {
+            const val = this.env[key];
+            if (val) envVars[key] = val;
           }
-          if (this.env.HEAV3NS_MASTER_SECRET) {
-            envVars.HEAV3NS_MASTER_SECRET = this.env.HEAV3NS_MASTER_SECRET;
+          try {
+            await container.start({ enableInternet: true, env: envVars });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!/already running/i.test(msg)) throw err;
           }
-          if (this.env.HEAV3NS_ADMIN_KEY) {
-            envVars.HEAV3NS_ADMIN_KEY = this.env.HEAV3NS_ADMIN_KEY;
-          }
-          container.start({ enableInternet: true, env: envVars });
         }
         const port = container.getTcpPort(8080);
-        for (let attempt = 0; attempt < 40; attempt += 1) {
+        for (let attempt = 0; attempt < 50; attempt += 1) {
           try {
             const probe = await port.fetch("http://container/healthz");
             if (probe.ok) {
@@ -138,7 +188,7 @@ export class Heav3nsContainer {
           } catch {
             // wait for Rust server startup
           }
-          await new Promise((r) => setTimeout(r, Math.min(200, 25 * (attempt + 1))));
+          await new Promise((r) => setTimeout(r, Math.min(250, 30 * (attempt + 1))));
         }
         throw new Error("Container failed healthz readiness within timeout");
       })().finally(() => {
@@ -162,7 +212,14 @@ export class Heav3nsContainer {
       return fetch(new Request(target.toString(), request));
     }
 
-    const port = await this.ensureBooted();
-    return port.fetch(request);
+    const fwdReq = this.buildForwardedRequest(request);
+    try {
+      const port = await this.ensureBooted();
+      return await port.fetch(fwdReq);
+    } catch (err) {
+      this.ready = false;
+      this.tcpPort = null;
+      throw err;
+    }
   }
 }

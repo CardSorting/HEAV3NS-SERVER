@@ -22,10 +22,18 @@ export interface Env {
   HEAV3NS_PUBLIC_BASE_URL?: string;
   HEAV3NS_CORS_ORIGINS?: string;
   HEAV3NS_PUBLIC_ASSET_BASE_URL?: string;
+  HEAV3NS_CF_STREAM_HUB_URL?: string;
+  HEAV3NS_CF_COORDINATION_URL?: string;
   HEAV3NS_INTERNAL_SECRET?: string;
   HEAV3NS_MASTER_SECRET?: string;
   HEAV3NS_ADMIN_KEY?: string;
   HEAV3NS_TRUST_FORWARDED_HOST?: string;
+  HEAV3NS_APPLE_BUNDLE_ID?: string;
+  HEAV3NS_GOOGLE_PACKAGE_NAME?: string;
+  HEAV3NS_GOOGLE_PLAY_ACCESS_TOKEN?: string;
+  HEAV3NS_IAP_ALLOW_SANDBOX?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_D1_DATABASE_ID?: string;
 }
 
 const ENCODER = new TextEncoder();
@@ -58,6 +66,9 @@ export function resolveAllowedCorsOrigin(origin: string | null, env: Env): strin
   const trimmed = origin.trim();
   if (!trimmed) return null;
   if (trimmed === "capacitor://localhost" || trimmed === "https://localhost") {
+    return trimmed;
+  }
+  if (/^https:\/\/([a-z0-9-]+\.)?heav3ns-client\.pages\.dev$/i.test(trimmed)) {
     return trimmed;
   }
   if (

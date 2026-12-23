@@ -231,39 +231,134 @@ async function checkEdgeRateLimit(
   return { allowed: true, retryAfterSecs: 0 };
 }
 
+function guessAssetContentType(key: string): string {
+  const lower = key.toLowerCase();
+  if (lower.endsWith(".mp3")) return "audio/mpeg";
+  if (lower.endsWith(".mp4")) return "video/mp4";
+  if (lower.endsWith(".ogg")) return "audio/ogg";
+  if (lower.endsWith(".wav")) return "audio/wav";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".glb")) return "model/gltf-binary";
+  if (lower.endsWith(".wasm")) return "application/wasm";
+  if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) return "application/json; charset=utf-8";
+  return "application/octet-stream";
+}
+
+function parseByteRange(rangeHeader: string | null, totalSize: number): { offset: number; length: number; end: number } | null {
+  if (!rangeHeader || totalSize <= 0) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) return null;
+  const [, startStr, endStr] = match;
+  let start = startStr ? Number.parseInt(startStr, 10) : 0;
+  let end = endStr ? Number.parseInt(endStr, 10) : totalSize - 1;
+  if (!startStr && endStr) {
+    const suffix = Number.parseInt(endStr, 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize) {
+    return null;
+  }
+  end = Math.min(end, totalSize - 1);
+  if (end < start) return null;
+  return { offset: start, length: end - start + 1, end };
+}
+
 async function handlePublicAssetFromR2(request: Request, env: Env, key: string): Promise<Response | null> {
-  if (!env.PUBLIC_ASSETS || !key || key.includes("..")) return null;
+  if (!env.PUBLIC_ASSETS || !key || key.includes("..") || key.startsWith("/")) return null;
+  const cacheControl = key.endsWith(".json")
+    ? "public, max-age=60, stale-while-revalidate=300"
+    : "public, max-age=31536000, immutable";
+  const rangeHdr = request.headers.get("range");
+
+  if (request.method === "HEAD") {
+    const head = await env.PUBLIC_ASSETS.head(key);
+    if (!head) return null;
+    const etag = `"${head.etag}"`;
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "content-type": head.httpMetadata?.contentType ?? guessAssetContentType(key),
+        "content-length": String(head.size),
+        "accept-ranges": "bytes",
+        etag,
+        "cache-control": cacheControl,
+        "cdn-cache-control": cacheControl,
+        "access-control-allow-origin": "*",
+        "cross-origin-resource-policy": "cross-origin",
+      },
+    });
+  }
+
+  if (rangeHdr) {
+    const head = await env.PUBLIC_ASSETS.head(key);
+    if (!head) return null;
+    const parsed = parseByteRange(rangeHdr, head.size);
+    if (!parsed) {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          "content-range": `bytes */${head.size}`,
+          "access-control-allow-origin": "*",
+        },
+      });
+    }
+    const partial = await env.PUBLIC_ASSETS.get(key, {
+      range: { offset: parsed.offset, length: parsed.length },
+    });
+    if (!partial) return null;
+    return new Response(partial.body, {
+      status: 206,
+      headers: {
+        "content-type": partial.httpMetadata?.contentType ?? guessAssetContentType(key),
+        "content-length": String(parsed.length),
+        "content-range": `bytes ${parsed.offset}-${parsed.end}/${head.size}`,
+        "accept-ranges": "bytes",
+        etag: `"${partial.etag}"`,
+        "cache-control": cacheControl,
+        "cdn-cache-control": cacheControl,
+        "access-control-allow-origin": "*",
+        "cross-origin-resource-policy": "cross-origin",
+      },
+    });
+  }
+
   const obj = await env.PUBLIC_ASSETS.get(key);
   if (!obj) return null;
   const etag = `"${obj.etag}"`;
   if (request.headers.get("if-none-match")?.trim() === etag) {
-    return new Response(null, { status: 304, headers: { etag } });
+    return new Response(null, {
+      status: 304,
+      headers: {
+        etag,
+        "access-control-allow-origin": "*",
+        "cross-origin-resource-policy": "cross-origin",
+      },
+    });
   }
-  const cacheControl = key.endsWith(".json")
-    ? "public, max-age=60, stale-while-revalidate=300"
-    : "public, max-age=31536000, immutable";
   return new Response(obj.body, {
     status: 200,
     headers: {
-      "content-type": obj.httpMetadata?.contentType ?? "application/octet-stream",
+      "content-type": obj.httpMetadata?.contentType ?? guessAssetContentType(key),
+      "content-length": String(obj.size),
+      "accept-ranges": "bytes",
       etag,
       "cache-control": cacheControl,
       "cdn-cache-control": cacheControl,
+      "access-control-allow-origin": "*",
+      "cross-origin-resource-policy": "cross-origin",
     },
   });
 }
 
-function selectContainerStub(env: Env, pathname: string): DurableObjectStub {
-  // Preserve stateful affinity for real-time Shared-World Town WS, KNC/UDP tunnels & matchmaking on primary shard
-  let shard = "primary";
-  if (pathname.startsWith("/v1/world/") || pathname.startsWith("/v1/worlds/")) {
-    shard = "primary";
-  } else if (pathname.startsWith("/v1/profile") || pathname.startsWith("/v1/roster")) {
-    shard = `profile-${fnv1a32(pathname) % 4}`;
-  } else if (pathname.startsWith("/v1/guilds") || pathname.startsWith("/v1/sparring")) {
-    shard = "social-0";
-  }
-  return env.HEAV3NS_CONTAINER.get(env.HEAV3NS_CONTAINER.idFromName(shard));
+function selectContainerStub(env: Env, _pathname: string): DurableObjectStub {
+  // Route stateful auth, profile, IAP, cashshop, social & shared-world town traffic to the
+  // linearizable primary container shard so read-after-write consistency never splits across DOs.
+  return env.HEAV3NS_CONTAINER.get(env.HEAV3NS_CONTAINER.idFromName("primary"));
 }
 
 export default {
@@ -424,6 +519,71 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
   }
 
   // Internal DO bridges (strictly gated by constant-time internal secret)
+  if (url.pathname === "/internal/persistence/snapshot") {
+    if (!verifyInternalSecret(request, env)) {
+      return edgeErrorJson(403, "forbidden", "Invalid internal secret");
+    }
+    if (!env.ARTIFACTS) {
+      return edgeErrorJson(503, "artifacts_unavailable", "Private R2 ARTIFACTS bucket not bound.");
+    }
+    const snapKey = "ledger/heav3ns_ledger.snapshot.json";
+    if (request.method === "GET") {
+      const obj = await env.ARTIFACTS.get(snapKey);
+      if (!obj) {
+        return edgeErrorJson(404, "not_found", "No durable ledger snapshot stored yet.");
+      }
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
+    if (request.method === "PUT") {
+      const body = await request.arrayBuffer();
+      if (body.byteLength === 0 || body.byteLength > 32 * 1024 * 1024) {
+        return edgeErrorJson(400, "invalid_snapshot", "Snapshot size out of bounds.");
+      }
+      await env.ARTIFACTS.put(snapKey, body, {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+      return Response.json({ ok: true, bytes: body.byteLength });
+    }
+    return edgeErrorJson(405, "method_not_allowed", "Only GET and PUT are supported.");
+  }
+
+  // Authenticated high-throughput R2 public asset sync bridge (strictly gated by HEAV3NS_INTERNAL_SECRET)
+  if (url.pathname === "/internal/assets/object") {
+    if (!verifyInternalSecret(request, env)) {
+      return edgeErrorJson(403, "forbidden", "Invalid internal secret");
+    }
+    if (request.method !== "PUT") {
+      return edgeErrorJson(405, "method_not_allowed", "Only PUT is supported.");
+    }
+    if (!env.PUBLIC_ASSETS) {
+      return edgeErrorJson(503, "public_assets_unavailable", "PUBLIC_ASSETS R2 bucket not bound.");
+    }
+    const key = (url.searchParams.get("key") ?? "").trim().replace(/^\/+/, "");
+    if (!key || key.length > 256 || key.includes("..") || !/^[a-zA-Z0-9._/\-]+$/.test(key)) {
+      return edgeErrorJson(400, "invalid_asset_key", "Invalid or unsafe R2 asset key.");
+    }
+    const body = await request.arrayBuffer();
+    if (body.byteLength === 0 || body.byteLength > 32 * 1024 * 1024) {
+      return edgeErrorJson(400, "invalid_asset_size", "Asset size out of bounds (1B..32MiB).");
+    }
+    const contentType = request.headers.get("content-type")?.trim() || guessAssetContentType(key);
+    const cacheControl =
+      request.headers.get("x-asset-cache-control")?.trim() ||
+      (key.endsWith(".json")
+        ? "public, max-age=60, stale-while-revalidate=300"
+        : "public, max-age=31536000, immutable");
+    await env.PUBLIC_ASSETS.put(key, body, {
+      httpMetadata: { contentType, cacheControl },
+    });
+    return Response.json({ ok: true, key, bytes: body.byteLength });
+  }
+
   const streamMatch = url.pathname.match(RE_INTERNAL_STREAM);
   if (streamMatch) {
     if (!verifyInternalSecret(request, env)) {
@@ -442,14 +602,15 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     return stub.fetch(new Request(`http://coord.internal${coordMatch[2]}${url.search}`, request));
   }
 
-  // Edge public asset CDN delivery from PUBLIC_ASSETS R2 bucket (fallback to container)
+  // Edge public asset CDN delivery from PUBLIC_ASSETS R2 bucket (supports GET/HEAD + 206 Range streaming)
   if (
-    request.method === "GET" &&
+    (request.method === "GET" || request.method === "HEAD") &&
     (url.pathname.startsWith("/v1/assets/") || url.pathname.startsWith("/staging/assets/"))
   ) {
-    const key = url.pathname.startsWith("/v1/assets/")
+    const rawKey = url.pathname.startsWith("/v1/assets/")
       ? url.pathname.slice("/v1/assets/".length)
       : url.pathname.slice("/staging/assets/".length);
+    const key = decodeURIComponent(rawKey);
     const r2Hit = await handlePublicAssetFromR2(request, env, key);
     if (r2Hit) return r2Hit;
   }

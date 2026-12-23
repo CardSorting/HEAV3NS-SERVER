@@ -50,21 +50,33 @@ function acquireDeployLock() {
 }
 
 const mode = process.argv[2] ?? "all";
-if (!["all", "worker"].includes(mode)) {
-  console.error("Usage: node bin/deploy.mjs [all|worker]");
+if (!["all", "worker", "migrations"].includes(mode)) {
+  console.error("Usage: node bin/deploy.mjs [all|worker|migrations]");
   process.exit(2);
+}
+
+function runStep(cmd, args, cwd) {
+  const env = { ...process.env, DOCKER_BUILDKIT: "1", CI: "1", WRANGLER_SEND_METRICS: "false" };
+  delete env.CLOUDFLARE_API_TOKEN;
+  const res = spawnSync(cmd, args, {
+    cwd,
+    env,
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  if (res.status !== 0) {
+    process.exit(res.status ?? 1);
+  }
 }
 
 const release = acquireDeployLock();
 try {
-  const env = { ...process.env, DOCKER_BUILDKIT: "1", CI: "1", WRANGLER_SEND_METRICS: "false" };
-  delete env.CLOUDFLARE_API_TOKEN;
-  const res = spawnSync("npx", ["--yes", "wrangler", "deploy"], {
-    cwd: path.join(ROOT, "cloudflare"),
-    env,
-    stdio: ["ignore", "inherit", "inherit"],
-  });
-  process.exit(res.status ?? 1);
+  const cfDir = path.join(ROOT, "cloudflare");
+  if (mode === "all" || mode === "migrations") {
+    runStep("npx", ["--yes", "wrangler", "d1", "migrations", "apply", "heav3ns-ledger", "--remote"], cfDir);
+  }
+  if (mode === "all" || mode === "worker") {
+    runStep("npx", ["--yes", "wrangler", "deploy"], cfDir);
+  }
 } finally {
   release();
 }

@@ -38,7 +38,7 @@ RUN set -eu; \
     fi
 
 WORKDIR /app
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 
 RUN --mount=type=cache,id=heav3ns-cargo-reg-${TARGETARCH},target=/usr/local/cargo/registry \
     --mount=type=cache,id=heav3ns-cargo-git-${TARGETARCH},target=/usr/local/cargo/git \

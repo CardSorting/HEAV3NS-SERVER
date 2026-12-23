@@ -13,18 +13,25 @@ interface D1Database {
   batch<T = unknown>(statements: D1PreparedStatement[]): Promise<T[]>;
 }
 
-interface R2ObjectBody {
+interface R2Object {
   key: string;
   etag: string;
   size: number;
   httpMetadata?: { contentType?: string; cacheControl?: string };
+}
+
+interface R2ObjectBody extends R2Object {
   arrayBuffer(): Promise<ArrayBuffer>;
   text(): Promise<string>;
   body: ReadableStream<Uint8Array>;
 }
 
 interface R2Bucket {
-  get(key: string): Promise<R2ObjectBody | null>;
+  head(key: string): Promise<R2Object | null>;
+  get(
+    key: string,
+    options?: { range?: { offset?: number; length?: number; suffix?: number } }
+  ): Promise<R2ObjectBody | null>;
   put(
     key: string,
     value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string,
@@ -81,7 +88,7 @@ interface ContainerTcpPort {
 
 interface DurableObjectContainer {
   running: boolean;
-  start(options?: { enableInternet?: boolean; env?: Record<string, string> }): void;
+  start(options?: { enableInternet?: boolean; env?: Record<string, string> }): void | Promise<void>;
   getTcpPort(port: number): ContainerTcpPort;
 }
 
