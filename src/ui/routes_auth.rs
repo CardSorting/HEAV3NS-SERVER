@@ -52,9 +52,11 @@ pub async fn legacy_register(
 
 pub async fn register(
     State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
     Json(req): Json<CredentialsPayload>,
 ) -> Response {
-    match fabric.register_account(&req.username, &req.password) {
+    let client_ip = extract_client_ip(&headers);
+    match fabric.register_account_with_ip(&req.username, &req.password, &client_ip) {
         Ok((acc, token)) => {
             let profile = fabric.ledger().get_or_init_profile(&acc.account_id).ok();
             (

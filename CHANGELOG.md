@@ -3,6 +3,8 @@
 
 ## Unreleased
 
+- **Auth Lifecycle Hardening for Title Screen Auth Gates (`src/core/fabric.rs`, `src/ui/routes_auth.rs`):**
+  - Added IP-scoped registration rate limiting (`10` registrations / `60s` per IP -> `429 RateLimited` with `Retry-After`) in `register_account_with_ip` and explicit `account_suspended`/`account_restricted` error classification tags on contained login responses for deterministic client security alert rendering.
 - **Zenith Pass 8 — Per-Room Lock Isolation, Zero-Rewind Resume, Realm Quotas, Protocol Watchdogs & Edge Hardening (`ADR-0007`):**
   - Eliminated global lock contention in `WorldInstanceHub` (`src/core/world_instance.rs`) by isolating every `(realm_id, world_slug, channel_id)` room inside its own `Arc<SharedState<WorldChannelRoom>>`; added per-realm `RealmResourceQuota` (`max_players`, `max_rooms`, `PUT /v1/admin/realms/:realm_id/quota`), `512`-entry `SyncAttributionEvent` fault audit ring (`GET /v1/admin/realms/telemetry`), duplicate-account `PeerSuperseded` ghost eviction, velocity clamping (`<= 2500 cm/s`), and AOI hysteresis (`enter 3500cm / exit 4000cm`).
   - Hardened `src/ui/routes_world.rs` with zero-rewind `resume_from_seq` + monotonic `last_sent_seq` deduplication, `8 KiB` inbound frame cap (`CloseFrame 1009`), `10s` pre-Hello handshake timeout (`CloseFrame 4002`), `20s` server Ping / `45s` zombie eviction (`CloseFrame 4009`), and rate-limited `sync_request` reconciliation.

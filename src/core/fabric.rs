@@ -290,8 +290,27 @@ impl HeavensGameFabric {
         raw_username: &str,
         password: &str,
     ) -> Result<(AccountRecord, String), ServerError> {
+        self.register_account_with_ip(raw_username, password, "127.0.0.1")
+    }
+
+    pub fn register_account_with_ip(
+        &self,
+        raw_username: &str,
+        password: &str,
+        client_ip: &str,
+    ) -> Result<(AccountRecord, String), ServerError> {
         self.economics.check_registration_allowed()?;
         let _work = self.lifecycle_gate.try_enter_work()?;
+        let rl_key = format!("register:{client_ip}");
+        let rl = self.coordination.check_rate_limit(&rl_key, 10, 60, 1);
+        if !rl.allowed {
+            self.telemetry.inc_rate_limit_block();
+            return Err(ServerError::RateLimited {
+                retry_after_secs: rl.retry_after_secs,
+                message: "Too many account creation attempts; please wait before retrying."
+                    .to_string(),
+            });
+        }
         let username = validate_username(raw_username).map_err(ServerError::Validation)?;
         if password.len() < 4 || password.len() > 128 {
             return Err(ServerError::Validation(
@@ -306,7 +325,7 @@ impl HeavensGameFabric {
             "auth.register",
             "info",
             &account.username,
-            &format!("account registered uid={}", account.user_uid),
+            &format!("account registered uid={} ip={client_ip}", account.user_uid),
         );
         let _ = self.ledger.record_audit(ev);
         let _ = self.ledger.enqueue_outbox(
@@ -343,9 +362,13 @@ impl HeavensGameFabric {
         };
         if account.status != AccountStatus::Active {
             self.telemetry.inc_auth_failure();
+            let code_tag = match account.status {
+                AccountStatus::Banned => "account_suspended",
+                AccountStatus::Frozen => "account_restricted",
+                AccountStatus::Active => "active",
+            };
             return Err(ServerError::Forbidden(format!(
-                "Account is {:?}: {}",
-                account.status,
+                "{code_tag}: Account is temporarily unavailable ({}).",
                 account
                     .containment_reason
                     .as_deref()
