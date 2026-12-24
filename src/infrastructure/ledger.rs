@@ -22,6 +22,9 @@ use uuid::Uuid;
 
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::error::ServerError;
+use crate::domain::iap::{
+    normalize_promo_code, validate_promo_code_record, PromoCodeRecord, DEFAULT_PROMO_CODES,
+};
 use crate::domain::interfaces::IGameLedger;
 use crate::domain::observability::{
     DailyTelemetryRollup, TelemetrySinkEvent, MAX_ROLLING_TELEMETRY_DAYS,
@@ -73,6 +76,8 @@ struct LedgerState {
     economic_policy: Option<EconomicContainmentPolicy>,
     #[serde(default)]
     telemetry_days: BTreeMap<String, DailyTelemetryRollup>,
+    #[serde(default)]
+    promo_codes: BTreeMap<String, PromoCodeRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +236,15 @@ enum WalOp {
     },
     UpsertTelemetryRollup {
         rollup: DailyTelemetryRollup,
+    },
+    UpsertPromoCode {
+        promo: PromoCodeRecord,
+    },
+    CommitPromoRedemption {
+        profile: Box<PlayerProfileBundle>,
+        promo: Box<PromoCodeRecord>,
+        outcome: DurableTxOutcome,
+        next_unit_uid: i64,
     },
 }
 
@@ -549,6 +563,30 @@ fn apply_wal_op(state: &mut LedgerState, op: WalOp) {
                 }
             }
         }
+        WalOp::UpsertPromoCode { promo } => {
+            state.promo_codes.insert(promo.code.clone(), promo);
+        }
+        WalOp::CommitPromoRedemption {
+            profile,
+            promo,
+            outcome,
+            next_unit_uid,
+        } => {
+            state.next_unit_uid = state.next_unit_uid.max(next_unit_uid);
+            state
+                .profiles_by_account
+                .insert(profile.account_id.clone(), *profile);
+            state.promo_codes.insert(promo.code.clone(), *promo);
+            let tx_id = outcome.tx_id.clone();
+            if !state.tx_outcomes.contains_key(&tx_id) {
+                state.tx_outcome_order.push(tx_id.clone());
+            }
+            state.tx_outcomes.insert(tx_id, outcome);
+            while state.tx_outcome_order.len() > MAX_DURABLE_TX_OUTCOMES {
+                let oldest = state.tx_outcome_order.remove(0);
+                state.tx_outcomes.remove(&oldest);
+            }
+        }
     }
 }
 
@@ -560,6 +598,7 @@ impl HybridGameLedger {
             ..LedgerState::default()
         };
         seed_default_guilds_and_rooms(&mut initial);
+        seed_default_promo_codes(&mut initial);
         Self {
             state: SharedState::new(initial),
             wal_metrics: std::sync::Arc::new(Mutex::new(WalMetrics::default())),
@@ -715,6 +754,9 @@ impl HybridGameLedger {
                 }
             }
         }
+
+        // Seed starter promo codes on fresh/upgraded ledgers + optional env overrides
+        seed_default_promo_codes(&mut state);
 
         // Open persistent active WAL handle + record OS FileIdentity (`REPORT-030`)
         let handle = OpenOptions::new()
@@ -933,6 +975,44 @@ impl HybridGameLedger {
                     json!(Utc::now().to_rfc3339()),
                 ],
             },
+            WalOp::UpsertPromoCode { promo } => D1MirrorBatch {
+                seq,
+                op_name: "upsert_promo_code".to_string(),
+                sql: "INSERT INTO promo_codes (code, title, description, kching_amount, astrals_amount, blessing_days, max_redemptions, redemption_count, active, expires_at_ms, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(code) DO UPDATE SET title=excluded.title, description=excluded.description, kching_amount=excluded.kching_amount, astrals_amount=excluded.astrals_amount, blessing_days=excluded.blessing_days, max_redemptions=excluded.max_redemptions, redemption_count=excluded.redemption_count, active=excluded.active, expires_at_ms=excluded.expires_at_ms, updated_at=excluded.updated_at".to_string(),
+                params: vec![
+                    json!(promo.code),
+                    json!(promo.title),
+                    json!(promo.description),
+                    json!(promo.kching_amount),
+                    json!(promo.astrals_amount),
+                    json!(promo.blessing_days),
+                    json!(promo.max_redemptions),
+                    json!(promo.redemption_count),
+                    json!(i32::from(promo.active)),
+                    json!(promo.expires_at_ms),
+                    json!(promo.created_by),
+                    json!(promo.created_at),
+                    json!(promo.updated_at),
+                ],
+            },
+            WalOp::CommitPromoRedemption { outcome, .. } => D1MirrorBatch {
+                seq,
+                op_name: "commit_promo_redemption".to_string(),
+                sql: "INSERT INTO durable_tx_outcomes (tx_id, account_id, scope, payload_sha256, status, status_code, response_body_json, wal_seq, receipt_hash, created_at, finalized_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(tx_id) DO NOTHING".to_string(),
+                params: vec![
+                    json!(outcome.tx_id),
+                    json!(outcome.account_id),
+                    json!(outcome.scope),
+                    json!(outcome.payload_sha256),
+                    json!("finalized"),
+                    json!(outcome.status_code),
+                    json!(outcome.response_body.to_string()),
+                    json!(outcome.wal_seq),
+                    json!(outcome.receipt_hash),
+                    json!(outcome.created_at),
+                    json!(outcome.finalized_at),
+                ],
+            },
             _ => D1MirrorBatch {
                 seq,
                 op_name: "wal_checkpoint_sync".to_string(),
@@ -1113,6 +1193,59 @@ impl HybridGameLedger {
         m.compactions = m.compactions.saturating_add(1);
         m.latency.record_us(t0.elapsed().as_micros() as u64);
         Ok(())
+    }
+}
+
+fn seed_default_promo_codes(state: &mut LedgerState) {
+    let now = Utc::now().to_rfc3339();
+    if state.promo_codes.is_empty() {
+        for spec in DEFAULT_PROMO_CODES {
+            state.promo_codes.insert(
+                spec.code.to_string(),
+                PromoCodeRecord {
+                    code: spec.code.to_string(),
+                    title: spec.title.to_string(),
+                    description: spec.description.to_string(),
+                    kching_amount: spec.kching_amount,
+                    astrals_amount: spec.astrals_amount,
+                    blessing_days: spec.blessing_days,
+                    max_redemptions: spec.max_redemptions,
+                    redemption_count: 0,
+                    active: true,
+                    expires_at_ms: None,
+                    created_by: "system".to_string(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+            );
+        }
+    }
+    if let Ok(raw) = std::env::var("HEAV3NS_PROMO_CODES_JSON") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut parsed) = serde_json::from_str::<Vec<PromoCodeRecord>>(trimmed) {
+                for mut rec in parsed.drain(..) {
+                    if let Ok(code) = normalize_promo_code(&rec.code) {
+                        rec.code = code;
+                        if rec.title.trim().is_empty() {
+                            rec.title = format!("Promo {}", rec.code);
+                        }
+                        if rec.created_by.trim().is_empty() {
+                            rec.created_by = "env".to_string();
+                        }
+                        if rec.created_at.trim().is_empty() {
+                            rec.created_at = now.clone();
+                        }
+                        if rec.updated_at.trim().is_empty() {
+                            rec.updated_at = now.clone();
+                        }
+                        if validate_promo_code_record(&rec).is_ok() {
+                            state.promo_codes.entry(rec.code.clone()).or_insert(rec);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1344,6 +1477,133 @@ impl IGameLedger for HybridGameLedger {
             next_unit_uid,
         })?;
         Ok((profile, outcome))
+    }
+
+    fn find_promo_code(&self, code: &str) -> Option<PromoCodeRecord> {
+        let key = code.trim().to_ascii_uppercase();
+        self.state.read().promo_codes.get(&key).cloned()
+    }
+
+    fn list_promo_codes(&self) -> Vec<PromoCodeRecord> {
+        self.state.read().promo_codes.values().cloned().collect()
+    }
+
+    fn upsert_promo_code(
+        &self,
+        mut promo: PromoCodeRecord,
+    ) -> Result<PromoCodeRecord, ServerError> {
+        self.verify_wal_ready()?;
+        promo.code = normalize_promo_code(&promo.code).map_err(ServerError::Validation)?;
+        promo.title = promo.title.trim().to_string();
+        promo.description = promo.description.trim().to_string();
+        validate_promo_code_record(&promo).map_err(ServerError::Validation)?;
+
+        let saved = {
+            let mut guard = self.state.write();
+            let now = Utc::now().to_rfc3339();
+            if let Some(existing) = guard.promo_codes.get(&promo.code) {
+                promo.redemption_count = existing.redemption_count;
+                promo.created_at = existing.created_at.clone();
+                if promo.created_by.trim().is_empty() {
+                    promo.created_by = existing.created_by.clone();
+                }
+            } else {
+                promo.redemption_count = 0;
+                if promo.created_at.trim().is_empty() {
+                    promo.created_at = now.clone();
+                }
+            }
+            promo.updated_at = now;
+            guard.promo_codes.insert(promo.code.clone(), promo.clone());
+            promo
+        };
+        self.append_wal(&WalOp::UpsertPromoCode {
+            promo: saved.clone(),
+        })?;
+        Ok(saved)
+    }
+
+    fn commit_promo_redemption(
+        &self,
+        mut profile: PlayerProfileBundle,
+        mut promo: PromoCodeRecord,
+        mut outcome: DurableTxOutcome,
+    ) -> Result<(PlayerProfileBundle, PromoCodeRecord, DurableTxOutcome), ServerError> {
+        self.verify_wal_ready()?;
+        let next_wal_seq = self.wal_metrics.lock().seq.saturating_add(1);
+        let next_unit_uid = {
+            let mut guard = self.state.write();
+            if let Some(existing) = guard.tx_outcomes.get(&outcome.tx_id) {
+                if existing.payload_sha256 != outcome.payload_sha256 {
+                    return Err(ServerError::Conflict(format!(
+                        "idempotency payload mismatch for tx '{}'",
+                        outcome.tx_id
+                    )));
+                }
+                let current_profile = guard
+                    .profiles_by_account
+                    .get(&profile.account_id)
+                    .cloned()
+                    .unwrap_or(profile);
+                let current_promo = guard.promo_codes.get(&promo.code).cloned().unwrap_or(promo);
+                return Ok((current_profile, current_promo, existing.clone()));
+            }
+            let Some(live_promo) = guard.promo_codes.get(&promo.code).cloned() else {
+                return Err(ServerError::NotFound(
+                    "Promo code not found. Double-check the code and try again.".to_string(),
+                ));
+            };
+            if !live_promo.active {
+                return Err(ServerError::Validation(
+                    "This promo code is no longer active.".to_string(),
+                ));
+            }
+            if let Some(exp_ms) = live_promo.expires_at_ms {
+                if Utc::now().timestamp_millis() > exp_ms {
+                    return Err(ServerError::Validation(
+                        "This promo code has expired.".to_string(),
+                    ));
+                }
+            }
+            if let Some(max) = live_promo.max_redemptions {
+                if live_promo.redemption_count >= max {
+                    return Err(ServerError::Conflict(
+                        "This promo code has reached its redemption limit.".to_string(),
+                    ));
+                }
+            }
+
+            let now = Utc::now().to_rfc3339();
+            promo = live_promo;
+            promo.redemption_count = promo.redemption_count.saturating_add(1);
+            promo.updated_at = now.clone();
+
+            profile.revision = profile.revision.saturating_add(1);
+            profile.updated_at = now.clone();
+            outcome.wal_seq = next_wal_seq;
+            outcome.finalized_at = now;
+
+            guard
+                .profiles_by_account
+                .insert(profile.account_id.clone(), profile.clone());
+            guard.promo_codes.insert(promo.code.clone(), promo.clone());
+            guard.tx_outcome_order.push(outcome.tx_id.clone());
+            guard
+                .tx_outcomes
+                .insert(outcome.tx_id.clone(), outcome.clone());
+            while guard.tx_outcome_order.len() > MAX_DURABLE_TX_OUTCOMES {
+                let oldest = guard.tx_outcome_order.remove(0);
+                guard.tx_outcomes.remove(&oldest);
+            }
+            guard.next_unit_uid
+        };
+        self.append_wal(&WalOp::CommitPromoRedemption {
+            profile: Box::new(profile.clone()),
+            promo: Box::new(promo.clone()),
+            outcome: outcome.clone(),
+            next_unit_uid,
+        })?;
+        Ok((profile, promo, outcome))
     }
 
     fn load_economic_policy(&self) -> Option<EconomicContainmentPolicy> {

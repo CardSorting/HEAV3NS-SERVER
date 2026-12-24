@@ -13,6 +13,7 @@ use crate::core::lifecycle_gate::OperationalMode;
 use crate::core::world_instance::{RealmResourceQuota, RealmStatus};
 use crate::core::HeavensGameFabric;
 use crate::domain::economics::EconomicContainmentPolicy;
+use crate::domain::iap::{normalize_promo_code, PromoCodeRecord};
 use crate::domain::observability::ObsSeverity;
 use crate::domain::types::AccountStatus;
 use crate::ui::http_helpers::{error_response, json_ok, require_platform_admin};
@@ -62,6 +63,23 @@ pub struct RealmQuarantinePayload {
 pub struct RealmQuotaPayload {
     pub max_players: usize,
     pub max_rooms: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertPromoCodePayload {
+    pub code: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub kching_amount: i64,
+    #[serde(default)]
+    pub astrals_amount: i64,
+    #[serde(default)]
+    pub blessing_days: i64,
+    pub max_redemptions: Option<u64>,
+    pub active: Option<bool>,
+    pub expires_at_ms: Option<i64>,
 }
 
 pub async fn security_telemetry(
@@ -563,6 +581,82 @@ pub async fn set_realm_quota(
         },
     ) {
         Ok(realm) => json_ok(json!({ "ok": true, "realm": realm })),
+        Err(e) => error_response(e),
+    }
+}
+
+/// Lists all promotional coupon codes (`GET /v1/admin/promo-codes`).
+pub async fn list_promo_codes(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    let codes = fabric.ledger().list_promo_codes();
+    json_ok(json!({
+        "ok": true,
+        "count": codes.len(),
+        "promo_codes": codes,
+    }))
+}
+
+/// Creates or updates a promotional coupon code (`POST /v1/admin/promo-codes`).
+pub async fn upsert_promo_code(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertPromoCodePayload>,
+) -> Response {
+    let actor = match require_platform_admin(&fabric, &headers) {
+        Ok(a) => a,
+        Err(e) => return error_response(e),
+    };
+    let code = match normalize_promo_code(&req.code) {
+        Ok(c) => c,
+        Err(msg) => return error_response(crate::domain::error::ServerError::Validation(msg)),
+    };
+    let rec = PromoCodeRecord {
+        code,
+        title: req.title,
+        description: req.description,
+        kching_amount: req.kching_amount,
+        astrals_amount: req.astrals_amount,
+        blessing_days: req.blessing_days,
+        max_redemptions: req.max_redemptions,
+        redemption_count: 0,
+        active: req.active.unwrap_or(true),
+        expires_at_ms: req.expires_at_ms,
+        created_by: actor,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    match fabric.ledger().upsert_promo_code(rec) {
+        Ok(saved) => json_ok(json!({ "ok": true, "promo_code": saved })),
+        Err(e) => error_response(e),
+    }
+}
+
+/// Immediately deactivates a promotional coupon code (`POST /v1/admin/promo-codes/:code/deactivate`).
+pub async fn deactivate_promo_code(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> Response {
+    if let Err(e) = require_platform_admin(&fabric, &headers) {
+        return error_response(e);
+    }
+    let normalized = match normalize_promo_code(&code) {
+        Ok(c) => c,
+        Err(msg) => return error_response(crate::domain::error::ServerError::Validation(msg)),
+    };
+    let Some(mut rec) = fabric.ledger().find_promo_code(&normalized) else {
+        return error_response(crate::domain::error::ServerError::NotFound(format!(
+            "Promo code '{normalized}' not found."
+        )));
+    };
+    rec.active = false;
+    match fabric.ledger().upsert_promo_code(rec) {
+        Ok(saved) => json_ok(json!({ "ok": true, "promo_code": saved })),
         Err(e) => error_response(e),
     }
 }

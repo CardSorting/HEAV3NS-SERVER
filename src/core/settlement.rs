@@ -20,8 +20,8 @@ use crate::core::workload_isolation::{
 use crate::domain::economics::GameCostCenterKind;
 use crate::domain::error::ServerError;
 use crate::domain::iap::{
-    compute_blessing_extension, compute_iap_grant, find_iap_sku, IapPlatform, IapPurchaseState,
-    VerifiedStoreReceipt, MAX_KC_CONVERT_PER_TX,
+    compute_blessing_extension, compute_iap_grant, find_iap_sku, normalize_promo_code, IapPlatform,
+    IapPurchaseState, VerifiedStoreReceipt, MAX_KC_CONVERT_PER_TX,
 };
 use crate::domain::settlement::{DurableTxOutcome, FinalityAuditReport, SettlementStatus};
 use crate::domain::types::{AccountStatus, Principal};
@@ -1049,6 +1049,285 @@ impl SettlementFinalityEngine {
                         fabric.obs().record_kching_conversion(
                             &principal.account_id,
                             amount_kc.max(0) as u64,
+                        );
+                        SingleFlightOutcome::Success {
+                            status_code: 200,
+                            body: saved_outcome.response_body,
+                            receipt_hash: saved_outcome.receipt_hash,
+                        }
+                    }
+                    Err(e) => Self::error_to_outcome(&e),
+                }
+            })
+            .await;
+
+        Self::outcome_to_resolution(outcome, coalesced)
+    }
+
+    /// Server-authoritative Promo Code / Coupon redemption (`POST /v1/iap/promo/redeem`).
+    /// Enforces normalized code validation, active/expiry checks, per-account one-time redemption,
+    /// global redemption cap enforcement, durable WAL finality, and `AsyncSingleFlight` coalescing.
+    pub async fn settle_promo_code_redemption(
+        &self,
+        fabric: &HeavensGameFabric,
+        principal: &Principal,
+        raw_code: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<SettlementResolution, ServerError> {
+        let code = normalize_promo_code(raw_code).map_err(ServerError::Validation)?;
+        let payload_sha256 =
+            sha256_hex(format!("promo_redeem|{}|{}", principal.account_id, code).as_bytes());
+        let tx_id = Self::resolve_tx_id("promo_redeem", &principal.account_id, idempotency_key);
+
+        if let Some(replayed) = self.check_durable_replay(fabric, &tx_id, &payload_sha256)? {
+            return Ok(replayed);
+        }
+
+        let (outcome, coalesced) = fabric
+            .workload()
+            .coordinator()
+            .run_single_flight(WorkloadLane::EconomyCashShop, &tx_id, || async {
+                match self.check_durable_replay(fabric, &tx_id, &payload_sha256) {
+                    Ok(Some(res)) => {
+                        return SingleFlightOutcome::Success {
+                            status_code: res.status_code,
+                            body: res.body,
+                            receipt_hash: res.receipt_hash,
+                        };
+                    }
+                    Err(e) => return Self::error_to_outcome(&e),
+                    Ok(None) => {}
+                }
+
+                let work_guard = match fabric.lifecycle_gate().try_enter_work() {
+                    Ok(g) => g,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+                let econ_permit = match fabric
+                    .economics()
+                    .try_acquire_permit_fair(
+                        GameCostCenterKind::CashShopSettlement,
+                        &principal.account_id,
+                        1_500,
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                let _acc_lock = fabric.lock_account(&principal.account_id);
+                let mut profile = match fabric.ledger().get_or_init_profile(&principal.account_id) {
+                    Ok(p) => p,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                if !profile.cashshop_json.is_object() {
+                    profile.cashshop_json = json!({});
+                }
+                let already_redeemed = profile
+                    .cashshop_json
+                    .get("redeemed_promo_codes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|c| c.eq_ignore_ascii_case(&code))
+                    })
+                    .unwrap_or(false);
+                if already_redeemed {
+                    return SingleFlightOutcome::Error {
+                        status_code: 409,
+                        code: "conflict".to_string(),
+                        message: format!(
+                            "Promo code '{code}' has already been redeemed on your account."
+                        ),
+                    };
+                }
+
+                let Some(promo) = fabric.ledger().find_promo_code(&code) else {
+                    return SingleFlightOutcome::Error {
+                        status_code: 404,
+                        code: "not_found".to_string(),
+                        message: "Promo code not found. Double-check the code and try again."
+                            .to_string(),
+                    };
+                };
+                if !promo.active {
+                    return SingleFlightOutcome::Error {
+                        status_code: 400,
+                        code: "validation_error".to_string(),
+                        message: "This promo code is no longer active.".to_string(),
+                    };
+                }
+                let now_ms = Utc::now().timestamp_millis();
+                if let Some(exp_ms) = promo.expires_at_ms {
+                    if now_ms > exp_ms {
+                        return SingleFlightOutcome::Error {
+                            status_code: 400,
+                            code: "validation_error".to_string(),
+                            message: "This promo code has expired.".to_string(),
+                        };
+                    }
+                }
+                if let Some(max) = promo.max_redemptions {
+                    if promo.redemption_count >= max {
+                        return SingleFlightOutcome::Error {
+                            status_code: 409,
+                            code: "conflict".to_string(),
+                            message: "This promo code has reached its redemption limit."
+                                .to_string(),
+                        };
+                    }
+                }
+
+                let cs_obj = profile.cashshop_json.as_object_mut().expect("cs object");
+                let cur_blessing = cs_obj.get("blessing_expires_at_ms").and_then(Value::as_i64);
+                let next_blessing = if promo.blessing_days > 0 {
+                    match compute_blessing_extension(cur_blessing, now_ms, promo.blessing_days) {
+                        Ok(exp) => Some(exp),
+                        Err(msg) => {
+                            return SingleFlightOutcome::Error {
+                                status_code: 400,
+                                code: "validation_error".to_string(),
+                                message: msg,
+                            };
+                        }
+                    }
+                } else {
+                    cur_blessing
+                };
+
+                let now = Utc::now().to_rfc3339();
+                profile.kching_balance = profile.kching_balance.saturating_add(promo.kching_amount);
+                let prev_bonus = cs_obj
+                    .get("bonus_kching")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let next_bonus = prev_bonus.saturating_add(promo.kching_amount);
+                cs_obj.insert("walletKc".to_string(), json!(profile.kching_balance));
+                cs_obj.insert("bonus_kching".to_string(), json!(next_bonus));
+                if let Some(exp) = next_blessing {
+                    cs_obj.insert("blessing_expires_at_ms".to_string(), json!(exp));
+                }
+
+                let mut redeemed_codes: Vec<String> = cs_obj
+                    .get("redeemed_promo_codes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                redeemed_codes.push(promo.code.clone());
+                cs_obj.insert("redeemed_promo_codes".to_string(), json!(redeemed_codes));
+
+                let mut history: Vec<Value> = cs_obj
+                    .get("promo_history")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                history.insert(
+                    0,
+                    json!({
+                        "code": promo.code,
+                        "title": promo.title,
+                        "kching_granted": promo.kching_amount,
+                        "astrals_granted": promo.astrals_amount,
+                        "blessing_days_granted": promo.blessing_days,
+                        "redeemed_at": now,
+                    }),
+                );
+                history.truncate(50);
+                cs_obj.insert("promo_history".to_string(), json!(history));
+
+                if !profile.economy_json.is_object() {
+                    profile.economy_json = json!({ "wallet": { "astrals": 0 } });
+                }
+                let wallet_obj = profile
+                    .economy_json
+                    .as_object_mut()
+                    .expect("econ obj")
+                    .entry("wallet".to_string())
+                    .or_insert_with(|| json!({ "astrals": 0 }))
+                    .as_object_mut()
+                    .expect("wallet obj");
+                let prev_astrals = wallet_obj
+                    .get("astrals")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let next_astrals = prev_astrals.saturating_add(promo.astrals_amount);
+                wallet_obj.insert("astrals".to_string(), json!(next_astrals));
+
+                let next_rev = profile.revision.saturating_add(1);
+                let receipt_hash = sha256_hex(
+                    format!(
+                        "promo|{tx_id}|{}|{}|{payload_sha256}|{next_rev}",
+                        principal.account_id, promo.code
+                    )
+                    .as_bytes(),
+                );
+                let response_body = json!({
+                    "ok": true,
+                    "tx_id": tx_id,
+                    "receipt_hash": receipt_hash,
+                    "deduplicated": false,
+                    "code": promo.code,
+                    "title": promo.title,
+                    "kching_granted": promo.kching_amount,
+                    "astrals_granted": promo.astrals_amount,
+                    "blessing_days_granted": promo.blessing_days,
+                    "kching_balance": profile.kching_balance,
+                    "bonus_kching": next_bonus,
+                    "astrals": next_astrals,
+                    "blessing_expires_at_ms": next_blessing,
+                    "redeemed_at": now,
+                    "revision": next_rev,
+                });
+
+                let durable_outcome = DurableTxOutcome {
+                    tx_id: tx_id.clone(),
+                    account_id: principal.account_id.clone(),
+                    scope: "promo_redeem".to_string(),
+                    payload_sha256: payload_sha256.clone(),
+                    status: SettlementStatus::Finalized,
+                    status_code: 200,
+                    response_body: response_body.clone(),
+                    wal_seq: 0,
+                    receipt_hash: receipt_hash.clone(),
+                    created_at: now.clone(),
+                    finalized_at: now,
+                };
+
+                let commit_res = fabric.ledger().commit_promo_redemption(
+                    profile,
+                    promo.clone(),
+                    durable_outcome,
+                );
+                drop(econ_permit);
+                drop(work_guard);
+
+                match commit_res {
+                    Ok((_saved_profile, saved_promo, saved_outcome)) => {
+                        let _ = fabric.ledger().enqueue_outbox(
+                            "iap.promo_redeemed",
+                            json!({
+                                "tx_id": saved_outcome.tx_id,
+                                "account_id": principal.account_id,
+                                "code": saved_promo.code,
+                                "kching_granted": saved_promo.kching_amount,
+                                "astrals_granted": saved_promo.astrals_amount,
+                            }),
+                        );
+                        self.settled_transactions_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        fabric.obs().record_promo_redemption(
+                            &principal.account_id,
+                            &saved_promo.code,
+                            saved_promo.kching_amount.max(0) as u64,
+                            saved_promo.astrals_amount.max(0) as u64,
                         );
                         SingleFlightOutcome::Success {
                             status_code: 200,

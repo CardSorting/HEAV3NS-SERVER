@@ -57,6 +57,11 @@ pub struct ConvertKcPayload {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct RedeemPromoPayload {
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct AppleNotificationPayload {
     #[serde(rename = "signedPayload")]
     pub signed_payload: String,
@@ -68,6 +73,7 @@ pub async fn get_iap_catalog(
     headers: HeaderMap,
 ) -> Response {
     let mut claimed_skus = Vec::new();
+    let mut promo_history: Vec<Value> = Vec::new();
     let mut kching_balance = 0i64;
     let mut paid_kching = 0i64;
     let mut bonus_kching = 0i64;
@@ -90,6 +96,9 @@ pub async fn get_iap_catalog(
                             .filter_map(Value::as_str)
                             .map(str::to_string)
                             .collect();
+                    }
+                    if let Some(hist) = cs.get("promo_history").and_then(Value::as_array) {
+                        promo_history = hist.iter().take(20).cloned().collect();
                     }
                 }
                 astrals = profile
@@ -114,6 +123,7 @@ pub async fn get_iap_catalog(
             "blessing_expires_at_ms": blessing_expires_at_ms,
         },
         "products": catalog,
+        "promo_history": promo_history,
     }))
 }
 
@@ -342,6 +352,58 @@ pub async fn convert_kching_to_astrals(
     match fabric
         .settlement()
         .settle_kc_to_astrals_conversion(&fabric, &principal, req.amount_kc, idem_key.as_deref())
+        .await
+    {
+        Ok(res) => {
+            let st = StatusCode::from_u16(res.status_code).unwrap_or(StatusCode::OK);
+            let mut resp = (st, Json(res.body)).into_response();
+            attach_workload_headers(
+                &mut resp,
+                &permit,
+                Some(res.work_status),
+                Some(&res.receipt_hash),
+            );
+            permit.record_http_status(st.as_u16());
+            resp
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// Promo Code / Coupon redemption (`POST /v1/iap/promo/redeem`).
+pub async fn redeem_promo_code(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    Json(req): Json<RedeemPromoPayload>,
+) -> Response {
+    let principal = match require_principal(&fabric, &headers) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    let rl = fabric.coordination().check_rate_limit(
+        &format!("promo_redeem:{}", principal.account_id),
+        10,
+        60,
+        1,
+    );
+    if !rl.allowed {
+        return error_response(crate::domain::error::ServerError::RateLimited {
+            message: "Too many promo code attempts. Please wait a moment and try again."
+                .to_string(),
+            retry_after_secs: rl.retry_after_secs.max(1),
+        });
+    }
+    let permit = match acquire_lane_permit(&fabric, WorkloadLane::EconomyCashShop, 250).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match fabric
+        .settlement()
+        .settle_promo_code_redemption(&fabric, &principal, &req.code, idem_key.as_deref())
         .await
     {
         Ok(res) => {

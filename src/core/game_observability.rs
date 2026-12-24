@@ -534,6 +534,36 @@ impl GameObservabilityHub {
         self.persist_rollup_if_due(&day, true);
     }
 
+    pub fn record_promo_redemption(
+        &self,
+        account_id: &str,
+        code: &str,
+        kching_granted: u64,
+        astrals_granted: u64,
+    ) {
+        let day = Self::today_utc();
+        let hash = pseudonymize_account_id(account_id);
+        {
+            let mut st = self.state.write();
+            let d = Self::ensure_day(&mut st.days, &day);
+            d.active_account_hashes.insert(hash.clone());
+        }
+        let mut attrs = BTreeMap::new();
+        attrs.insert("account_hash".to_string(), hash);
+        attrs.insert("code".to_string(), code.to_string());
+        attrs.insert("kching_granted".to_string(), kching_granted.to_string());
+        attrs.insert("astrals_granted".to_string(), astrals_granted.to_string());
+        self.emit(
+            ObsSeverity::Info,
+            "iap",
+            "monetization",
+            "iap.promo_redeemed",
+            "ok",
+            attrs,
+        );
+        self.persist_rollup_if_due(&day, false);
+    }
+
     pub fn list_sessions(&self, active_only: bool, limit: usize) -> Vec<GameSessionRecord> {
         let cap = limit.clamp(1, 200);
         let now_ms = Utc::now().timestamp_millis();

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::domain::economics::EconomicContainmentPolicy;
 use crate::domain::error::ServerError;
-use crate::domain::iap::{IapWebhookEvent, VerifiedStoreReceipt};
+use crate::domain::iap::{IapWebhookEvent, PromoCodeRecord, VerifiedStoreReceipt};
 use crate::domain::observability::{DailyTelemetryRollup, TelemetrySinkEvent};
 use crate::domain::partition_lanes::{
     AssetCompressionStats, D1MirrorTelemetry, DrSnapshotVerification, MatchEventSegment,
@@ -56,6 +56,16 @@ pub trait IGameLedger: Send + Sync {
         profile: PlayerProfileBundle,
         outcome: DurableTxOutcome,
     ) -> Result<(PlayerProfileBundle, DurableTxOutcome), ServerError>;
+
+    fn find_promo_code(&self, code: &str) -> Option<PromoCodeRecord>;
+    fn list_promo_codes(&self) -> Vec<PromoCodeRecord>;
+    fn upsert_promo_code(&self, promo: PromoCodeRecord) -> Result<PromoCodeRecord, ServerError>;
+    fn commit_promo_redemption(
+        &self,
+        profile: PlayerProfileBundle,
+        promo: PromoCodeRecord,
+        outcome: DurableTxOutcome,
+    ) -> Result<(PlayerProfileBundle, PromoCodeRecord, DurableTxOutcome), ServerError>;
 
     fn load_economic_policy(&self) -> Option<EconomicContainmentPolicy>;
     fn save_economic_policy(

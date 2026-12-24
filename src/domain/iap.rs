@@ -8,6 +8,138 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BLESSING_STACK_DAYS: i64 = 180;
 pub const BLESSING_DAILY_ASTRALS: i64 = 90;
 pub const MAX_KC_CONVERT_PER_TX: i64 = 100_000;
+pub const MIN_PROMO_CODE_LEN: usize = 3;
+pub const MAX_PROMO_CODE_LEN: usize = 32;
+pub const MAX_PROMO_KCHING_GRANT: i64 = 1_000_000;
+pub const MAX_PROMO_ASTRALS_GRANT: i64 = 1_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoCodeRecord {
+    pub code: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub kching_amount: i64,
+    #[serde(default)]
+    pub astrals_amount: i64,
+    #[serde(default)]
+    pub blessing_days: i64,
+    #[serde(default)]
+    pub max_redemptions: Option<u64>,
+    #[serde(default)]
+    pub redemption_count: u64,
+    #[serde(default = "default_promo_active")]
+    pub active: bool,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_promo_active() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PromoCodeSeedSpec {
+    pub code: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub kching_amount: i64,
+    pub astrals_amount: i64,
+    pub blessing_days: i64,
+    pub max_redemptions: Option<u64>,
+}
+
+/// Default starter promo codes seeded when a fresh ledger initializes.
+/// Operators can add, update, or deactivate codes at runtime via `/v1/admin/promo-codes`
+/// or supply additional codes via `HEAV3NS_PROMO_CODES_JSON`.
+pub const DEFAULT_PROMO_CODES: &[PromoCodeSeedSpec] = &[
+    PromoCodeSeedSpec {
+        code: "ASTRALWELCOME",
+        title: "Astralyn Welcome Gift",
+        description: "One-time welcome coupon crediting 500 K-Ching to your account.",
+        kching_amount: 500,
+        astrals_amount: 0,
+        blessing_days: 0,
+        max_redemptions: None,
+    },
+    PromoCodeSeedSpec {
+        code: "HEAV3NS2026",
+        title: "Astralyn Celebration Coupon",
+        description: "Special celebration coupon crediting 1,000 K-Ching and 320 Astrals.",
+        kching_amount: 1_000,
+        astrals_amount: 320,
+        blessing_days: 0,
+        max_redemptions: None,
+    },
+];
+
+/// Normalizes and validates a user- or admin-supplied promo code (`3..=32` ASCII `[A-Z0-9_-]`).
+pub fn normalize_promo_code(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_uppercase();
+    if normalized.len() < MIN_PROMO_CODE_LEN || normalized.len() > MAX_PROMO_CODE_LEN {
+        return Err(format!(
+            "Promo code must be between {MIN_PROMO_CODE_LEN} and {MAX_PROMO_CODE_LEN} characters."
+        ));
+    }
+    if !normalized
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(
+            "Promo code may only contain letters, numbers, hyphens (-), and underscores (_)."
+                .to_string(),
+        );
+    }
+    Ok(normalized)
+}
+
+/// Validates domain invariants for a `PromoCodeRecord` before persistence.
+pub fn validate_promo_code_record(rec: &PromoCodeRecord) -> Result<(), String> {
+    let canonical = normalize_promo_code(&rec.code)?;
+    if canonical != rec.code {
+        return Err("Promo code must be stored in canonical uppercase form.".to_string());
+    }
+    if rec.title.trim().is_empty() || rec.title.trim().len() > 80 {
+        return Err("Promo code title must be 1..=80 characters.".to_string());
+    }
+    if rec.description.trim().len() > 240 {
+        return Err("Promo code description must be at most 240 characters.".to_string());
+    }
+    if !(0..=MAX_PROMO_KCHING_GRANT).contains(&rec.kching_amount) {
+        return Err(format!(
+            "kching_amount must be between 0 and {MAX_PROMO_KCHING_GRANT}."
+        ));
+    }
+    if !(0..=MAX_PROMO_ASTRALS_GRANT).contains(&rec.astrals_amount) {
+        return Err(format!(
+            "astrals_amount must be between 0 and {MAX_PROMO_ASTRALS_GRANT}."
+        ));
+    }
+    if !(0..=MAX_BLESSING_STACK_DAYS).contains(&rec.blessing_days) {
+        return Err(format!(
+            "blessing_days must be between 0 and {MAX_BLESSING_STACK_DAYS}."
+        ));
+    }
+    if rec.kching_amount == 0 && rec.astrals_amount == 0 && rec.blessing_days == 0 {
+        return Err(
+            "Promo code must grant at least one positive reward (K-Ching, Astrals, or Blessing days)."
+                .to_string(),
+        );
+    }
+    if let Some(max) = rec.max_redemptions {
+        if max == 0 {
+            return Err("max_redemptions must be at least 1 when set.".to_string());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

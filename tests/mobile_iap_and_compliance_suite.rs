@@ -545,3 +545,344 @@ async fn refund_clawback_driving_balance_negative_freezes_account_and_revokes_se
             || me_frozen.status() == StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn promo_code_admin_crud_redemption_idempotency_caps_and_wal_restart_durability() {
+    let data_dir = std::env::temp_dir().join(format!(
+        "heav3ns_promo_test_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let cfg = || heav3ns_server::ServerRuntimeConfig {
+        data_dir: Some(data_dir.clone()),
+        ..heav3ns_server::ServerRuntimeConfig::default()
+    };
+
+    let (token1, token2, balance1_after_welcome);
+    {
+        let fabric = heav3ns_server::build_fabric(cfg()).unwrap();
+        let (_acc1, tok1) = fabric
+            .register_account("promo_hero_one", "PromoPass!1")
+            .unwrap();
+        let (_acc2, tok2) = fabric
+            .register_account("promo_hero_two", "PromoPass!2")
+            .unwrap();
+        token1 = tok1;
+        token2 = tok2;
+        let app = build_router(fabric.clone());
+        let auth1 = format!("Bearer {token1}");
+        let auth2 = format!("Bearer {token2}");
+        let admin_key = "heav3ns-local-dev-admin-key";
+
+        // 1. Fail-closed admin check on /v1/admin/promo-codes
+        let unauth_admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/admin/promo-codes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_admin.status(), StatusCode::FORBIDDEN);
+
+        // 2. Seeded starter promo codes are present for admins
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/admin/promo-codes")
+                    .header("x-heav3ns-admin-key", admin_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json = json_body(list_resp).await;
+        assert!(list_json["count"].as_u64().unwrap() >= 2);
+
+        // 3. Account 1 redeems starter code case-insensitively with whitespace + Idempotency-Key
+        let cat_before = json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/iap/catalog")
+                        .header("authorization", &auth1)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let kc_before = cat_before["wallet"]["kching_balance"].as_i64().unwrap();
+
+        let redeem1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("idempotency-key", "idem-promo-welcome-1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "code": "  astralwelcome  " }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redeem1.status(), StatusCode::OK);
+        let r1 = json_body(redeem1).await;
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["code"], "ASTRALWELCOME");
+        assert_eq!(r1["kching_granted"], 500);
+        assert_eq!(r1["kching_balance"], kc_before + 500);
+        balance1_after_welcome = r1["kching_balance"].as_i64().unwrap();
+
+        // 4. Replay with SAME Idempotency-Key deduplicates cleanly (zero double credit!)
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("idempotency-key", "idem-promo-welcome-1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "ASTRALWELCOME" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay_body = json_body(replay).await;
+        assert_eq!(replay_body["deduplicated"], true);
+        assert_eq!(replay_body["kching_balance"], balance1_after_welcome);
+
+        // 5. Same account trying to redeem same code again with a NEW request -> 409 Conflict
+        let dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("idempotency-key", "idem-promo-welcome-2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "ASTRALWELCOME" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+        // 6. Admin creates a single-use (max_redemptions = 1) VIP coupon granting KC + Astrals
+        let create_vip = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/admin/promo-codes")
+                    .header("x-heav3ns-admin-key", admin_key)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "code": "vip-once-777",
+                            "title": "VIP One-Shot Coupon",
+                            "description": "Single global claim",
+                            "kching_amount": 1200,
+                            "astrals_amount": 480,
+                            "max_redemptions": 1
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_vip.status(), StatusCode::OK);
+        let vip_created = json_body(create_vip).await;
+        assert_eq!(vip_created["promo_code"]["code"], "VIP-ONCE-777");
+
+        // Account 2 claims VIP-ONCE-777 -> succeeds with +1200 KC & +480 Astrals
+        let vip_claim = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth2)
+                    .header("idempotency-key", "idem-vip-acc2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "VIP-ONCE-777" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vip_claim.status(), StatusCode::OK);
+        let vip_body = json_body(vip_claim).await;
+        assert_eq!(vip_body["kching_granted"], 1200);
+        assert_eq!(vip_body["astrals_granted"], 480);
+
+        // Account 1 attempts exhausted VIP-ONCE-777 -> 409 Conflict
+        let vip_exhausted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "VIP-ONCE-777" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vip_exhausted.status(), StatusCode::CONFLICT);
+
+        // 7. Expired code & deactivated code & unknown code are rejected cleanly
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/admin/promo-codes")
+                    .header("x-heav3ns-admin-key", admin_key)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "code": "OLDEXPIRED",
+                            "title": "Expired Coupon",
+                            "kching_amount": 100,
+                            "expires_at_ms": 1_000_000i64
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let exp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "OLDEXPIRED" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::BAD_REQUEST);
+
+        let deact_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/admin/promo-codes/HEAV3NS2026/deactivate")
+                    .header("x-heav3ns-admin-key", admin_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deact_resp.status(), StatusCode::OK);
+        let use_deact = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "HEAV3NS2026" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(use_deact.status(), StatusCode::BAD_REQUEST);
+
+        let unknown_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "NO_SUCH_CODE" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // 8. Reopen WAL ledger after simulated restart -> balance, promo_history, deactivation, & once-only lock persist!
+    {
+        let fabric2 = heav3ns_server::build_fabric(cfg()).unwrap();
+        let app2 = build_router(fabric2);
+        let auth1 = format!("Bearer {token1}");
+
+        let cat_after = json_body(
+            app2.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/iap/catalog")
+                        .header("authorization", &auth1)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            cat_after["wallet"]["kching_balance"],
+            balance1_after_welcome
+        );
+        let hist = cat_after["promo_history"].as_array().unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["code"], "ASTRALWELCOME");
+        assert_eq!(hist[0]["kching_granted"], 500);
+
+        // Cannot re-redeem ASTRALWELCOME after restart
+        let dup_after_restart = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &auth1)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "ASTRALWELCOME" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_after_restart.status(), StatusCode::CONFLICT);
+
+        // Deactivated HEAV3NS2026 stays deactivated after restart
+        let still_inactive = app2
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/iap/promo/redeem")
+                    .header("authorization", &format!("Bearer {token2}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "code": "HEAV3NS2026" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(still_inactive.status(), StatusCode::BAD_REQUEST);
+    }
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

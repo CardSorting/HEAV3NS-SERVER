@@ -911,7 +911,8 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
       url.pathname === "/v1/economy/wish" ||
       url.pathname === "/v1/economy/convert-kc" ||
       url.pathname === "/v1/iap/apple/verify" ||
-      url.pathname === "/v1/iap/google/verify") &&
+      url.pathname === "/v1/iap/google/verify" ||
+      url.pathname === "/v1/iap/promo/redeem") &&
     idemKey.length > 0;
   const canRetryEviction =
     request.method === "GET" || request.method === "HEAD" || isIdempotentSettlement;

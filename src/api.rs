@@ -62,6 +62,7 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             post(routes_iap::verify_sandbox_iap),
         )
         .route("/v1/iap/restore", post(routes_iap::restore_purchases))
+        .route("/v1/iap/promo/redeem", post(routes_iap::redeem_promo_code))
         .route(
             "/v1/webhooks/apple/notifications",
             post(routes_iap::apple_server_notifications_webhook),
@@ -242,6 +243,14 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
         .route(
             "/v1/admin/persistence/compact",
             post(routes_admin::persistence_compact),
+        )
+        .route(
+            "/v1/admin/promo-codes",
+            get(routes_admin::list_promo_codes).post(routes_admin::upsert_promo_code),
+        )
+        .route(
+            "/v1/admin/promo-codes/:code/deactivate",
+            post(routes_admin::deactivate_promo_code),
         )
         .route(
             "/internal/storage/maintenance",
