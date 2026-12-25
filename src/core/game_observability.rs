@@ -660,13 +660,16 @@ impl GameObservabilityHub {
         let peak_ccu_today = today_rollup.peak_ccu.max(live_ccu);
 
         let mut samples: Vec<u64> = st.duration_samples_ms.iter().copied().collect();
-        let avg_ms = if today_rollup.sessions_completed > 0 {
-            today_rollup.total_session_ms / today_rollup.sessions_completed
-        } else if !samples.is_empty() {
-            samples.iter().sum::<u64>() / samples.len() as u64
-        } else {
-            0
-        };
+        let avg_ms = today_rollup
+            .total_session_ms
+            .checked_div(today_rollup.sessions_completed)
+            .unwrap_or_else(|| {
+                samples
+                    .iter()
+                    .sum::<u64>()
+                    .checked_div(samples.len() as u64)
+                    .unwrap_or(0)
+            });
         let p50_ms = percentile_u64(&mut samples, 50.0);
         let p95_ms = percentile_u64(&mut samples, 95.0);
         let p99_ms = percentile_u64(&mut samples, 99.0);

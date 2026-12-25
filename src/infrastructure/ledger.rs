@@ -124,7 +124,7 @@ fn file_identity_of_path(path: &Path) -> Result<FileIdentity, ServerError> {
             .unwrap_or(0);
         Ok(FileIdentity {
             dev: 0,
-            ino: created_ns ^ meta.len(),
+            ino: created_ns,
         })
     }
 }

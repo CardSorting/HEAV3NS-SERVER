@@ -47,6 +47,47 @@ pub struct FinalityAuditReport {
     pub anomalies: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CashShopDeliveryMode {
+    #[default]
+    Locker,
+    Equip,
+    Bag,
+    Gift,
+}
+
+impl CashShopDeliveryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Locker => "locker",
+            Self::Equip => "equip",
+            Self::Bag => "bag",
+            Self::Gift => "gift",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CashShopPurchaseLine {
+    pub item_id: String,
+    pub product_no: Option<u64>,
+    pub product_id: Option<u64>,
+    pub name: Option<String>,
+    pub category_label: Option<String>,
+    pub archetype: Option<String>,
+    pub hero_id: Option<String>,
+    pub price_kc: i64,
+    pub quantity: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CashShopPurchaseOrder {
+    pub items: Vec<CashShopPurchaseLine>,
+    pub delivery_mode: CashShopDeliveryMode,
+    pub gift_recipient: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBridgeSummary {
     pub account_id: String,

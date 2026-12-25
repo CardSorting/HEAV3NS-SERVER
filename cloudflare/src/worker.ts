@@ -825,6 +825,7 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     url.pathname === "/v1/auth/login" ||
     url.pathname === "/v1/auth/register" ||
     url.pathname === "/v1/cashshop/purchase" ||
+    url.pathname === "/v1/cashshop/locker/claim" ||
     url.pathname === "/v1/economy/wish" ||
     url.pathname === "/v1/economy/convert-kc" ||
     url.pathname.startsWith("/v1/iap/") ||
@@ -835,6 +836,7 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     const bucketPath = isWorldUpgrade ? "/v1/world/ws" : url.pathname;
     const limit =
       url.pathname === "/v1/cashshop/purchase" ||
+      url.pathname === "/v1/cashshop/locker/claim" ||
       url.pathname === "/v1/economy/wish" ||
       url.pathname === "/v1/economy/convert-kc" ||
       url.pathname.startsWith("/v1/iap/")
@@ -908,6 +910,7 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
   const isIdempotentSettlement =
     request.method === "POST" &&
     (url.pathname === "/v1/cashshop/purchase" ||
+      url.pathname === "/v1/cashshop/locker/claim" ||
       url.pathname === "/v1/economy/wish" ||
       url.pathname === "/v1/economy/convert-kc" ||
       url.pathname === "/v1/iap/apple/verify" ||

@@ -23,7 +23,10 @@ use crate::domain::iap::{
     compute_blessing_extension, compute_iap_grant, find_iap_sku, normalize_promo_code, IapPlatform,
     IapPurchaseState, VerifiedStoreReceipt, MAX_KC_CONVERT_PER_TX,
 };
-use crate::domain::settlement::{DurableTxOutcome, FinalityAuditReport, SettlementStatus};
+use crate::domain::settlement::{
+    CashShopDeliveryMode, CashShopPurchaseLine, CashShopPurchaseOrder, DurableTxOutcome,
+    FinalityAuditReport, SettlementStatus,
+};
 use crate::domain::types::{AccountStatus, Principal};
 use crate::domain::workload::WorkloadLane;
 use crate::plumbing::crypto::sha256_hex;
@@ -183,7 +186,8 @@ impl SettlementFinalityEngine {
         }
     }
 
-    /// Server-authoritative Cash Shop settlement with durable WAL finality and `AsyncSingleFlight` coalescing.
+    /// Server-authoritative single-item Cash Shop settlement (backwards-compatible wrapper
+    /// delegating directly to `settle_cashshop_purchase_order`).
     pub async fn settle_cashshop_purchase(
         &self,
         fabric: &HeavensGameFabric,
@@ -193,25 +197,172 @@ impl SettlementFinalityEngine {
         quantity: u32,
         idempotency_key: Option<&str>,
     ) -> Result<SettlementResolution, ServerError> {
-        let trimmed_item = item_id.trim();
-        if trimmed_item.is_empty() || trimmed_item.len() > 128 {
+        let order = CashShopPurchaseOrder {
+            items: vec![CashShopPurchaseLine {
+                item_id: item_id.to_string(),
+                product_no: None,
+                product_id: None,
+                name: None,
+                category_label: None,
+                archetype: None,
+                hero_id: None,
+                price_kc,
+                quantity,
+            }],
+            delivery_mode: CashShopDeliveryMode::Locker,
+            gift_recipient: None,
+        };
+        self.settle_cashshop_purchase_order(fabric, principal, order, idempotency_key)
+            .await
+    }
+
+    /// Server-authoritative atomic single- or multi-item Cash Shop settlement (`POST /v1/cashshop/purchase`).
+    /// Supports complete multi-slot Fitting Room Looks, Costume Packages, Accessories, Companions,
+    /// Shopping Carts, Vault orders, and Gifts in ONE atomic WAL transaction with durable finality,
+    /// checked arithmetic, proportional `paid_kching`/`bonus_kching` accounting, and `AsyncSingleFlight`.
+    pub async fn settle_cashshop_purchase_order(
+        &self,
+        fabric: &HeavensGameFabric,
+        principal: &Principal,
+        order: CashShopPurchaseOrder,
+        idempotency_key: Option<&str>,
+    ) -> Result<SettlementResolution, ServerError> {
+        const MAX_ORDER_LINES: usize = 32;
+        const MAX_UNIT_PRICE_KC: i64 = 10_000_000;
+        const MAX_TOTAL_ORDER_KC: i64 = 50_000_000;
+        const MAX_LOCKER_HISTORY: usize = 300;
+
+        if order.items.is_empty() || order.items.len() > MAX_ORDER_LINES {
+            return Err(ServerError::Validation(format!(
+                "Cash Shop order must contain between 1 and {MAX_ORDER_LINES} items."
+            )));
+        }
+
+        let clean_recipient = order
+            .gift_recipient
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(48).collect::<String>());
+        if order.delivery_mode == CashShopDeliveryMode::Gift && clean_recipient.is_none() {
             return Err(ServerError::Validation(
-                "item_id must be 1..=128 characters.".to_string(),
+                "Gift purchases require a non-empty gift_recipient.".to_string(),
             ));
         }
-        if !(0..=10_000_000).contains(&price_kc) {
-            return Err(ServerError::Validation(
-                "price_kc out of allowed bounds.".to_string(),
-            ));
+
+        struct NormalizedLine {
+            item_id: String,
+            product_no: Option<u64>,
+            product_id: Option<u64>,
+            name: String,
+            category_label: String,
+            archetype: String,
+            hero_id: String,
+            price_kc: i64,
+            quantity: u32,
+            line_total_kc: i64,
         }
-        let qty = quantity.clamp(1, 50);
-        let payload_sha256 = sha256_hex(
-            format!(
-                "cashshop_purchase|{}|{}|{}|{}",
-                principal.account_id, trimmed_item, price_kc, qty
-            )
-            .as_bytes(),
+
+        let mut normalized = Vec::with_capacity(order.items.len());
+        let mut total_order_cost: i64 = 0;
+        let mut canonical_hash_input = format!(
+            "cashshop_purchase|{}|{}|{}",
+            principal.account_id,
+            order.delivery_mode.as_str(),
+            clean_recipient.as_deref().unwrap_or("")
         );
+
+        for raw in order.items {
+            let trimmed_item = raw.item_id.trim();
+            if trimmed_item.is_empty() || trimmed_item.len() > 128 {
+                return Err(ServerError::Validation(
+                    "item_id must be 1..=128 characters.".to_string(),
+                ));
+            }
+            if !(1..=MAX_UNIT_PRICE_KC).contains(&raw.price_kc) {
+                return Err(ServerError::Validation(
+                    "price_kc must be between 1 and 10,000,000.".to_string(),
+                ));
+            }
+            if raw.quantity == 0 || raw.quantity > 50 {
+                return Err(ServerError::Validation(
+                    "quantity must be between 1 and 50.".to_string(),
+                ));
+            }
+            let line_total = raw
+                .price_kc
+                .checked_mul(i64::from(raw.quantity))
+                .ok_or_else(|| ServerError::Validation("Order line price overflow.".to_string()))?;
+            total_order_cost = total_order_cost.checked_add(line_total).ok_or_else(|| {
+                ServerError::Validation("Order total price overflow.".to_string())
+            })?;
+            if total_order_cost > MAX_TOTAL_ORDER_KC {
+                return Err(ServerError::Validation(
+                    "Order total exceeds maximum allowed K-Ching per transaction.".to_string(),
+                ));
+            }
+
+            let name = raw
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed_item)
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let category_label = raw
+                .category_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Atelier")
+                .chars()
+                .take(48)
+                .collect::<String>();
+            let archetype = raw
+                .archetype
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("costume")
+                .chars()
+                .take(24)
+                .collect::<String>();
+            let hero_id = raw
+                .hero_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all")
+                .chars()
+                .take(24)
+                .collect::<String>();
+
+            canonical_hash_input.push_str(&format!(
+                "|{}:{}:{}:{}:{}",
+                trimmed_item,
+                raw.product_no.unwrap_or(0),
+                raw.product_id.unwrap_or(0),
+                raw.price_kc,
+                raw.quantity
+            ));
+
+            normalized.push(NormalizedLine {
+                item_id: trimmed_item.to_string(),
+                product_no: raw.product_no,
+                product_id: raw.product_id,
+                name,
+                category_label,
+                archetype,
+                hero_id,
+                price_kc: raw.price_kc,
+                quantity: raw.quantity,
+                line_total_kc: line_total,
+            });
+        }
+
+        let payload_sha256 = sha256_hex(canonical_hash_input.as_bytes());
         let tx_id =
             Self::resolve_tx_id("cashshop_purchase", &principal.account_id, idempotency_key);
 
@@ -219,6 +370,7 @@ impl SettlementFinalityEngine {
             return Ok(replayed);
         }
 
+        let delivery_mode = order.delivery_mode;
         let (outcome, coalesced) = fabric
             .workload()
             .coordinator()
@@ -285,48 +437,154 @@ impl SettlementFinalityEngine {
                     Err(e) => return Self::error_to_outcome(&e),
                 };
 
-                let total_cost = price_kc.saturating_mul(i64::from(qty));
-                if profile.kching_balance < total_cost {
+                if profile.kching_balance < total_order_cost {
                     return SingleFlightOutcome::Error {
                         status_code: 400,
-                        code: "validation_error".to_string(),
-                        message: "Insufficient K-Ching balance.".to_string(),
+                        code: "insufficient_balance".to_string(),
+                        message: format!(
+                            "Insufficient K-Ching balance (need {total_order_cost}, have {}).",
+                            profile.kching_balance
+                        ),
                     };
                 }
 
-                profile.kching_balance -= total_cost;
+                profile.kching_balance -= total_order_cost;
                 let now = Utc::now().to_rfc3339();
-                // Keep cashshop_json walletKc and locker reconciled with authoritative K-Ching balance
-                if let Some(cs_obj) = profile.cashshop_json.as_object_mut() {
-                    cs_obj.insert("walletKc".to_string(), json!(profile.kching_balance));
-                    let locker = cs_obj
-                        .entry("locker".to_string())
-                        .or_insert_with(|| json!([]));
-                    if let Some(arr) = locker.as_array_mut() {
-                        arr.push(json!({
-                            "tx_id": tx_id,
-                            "item_id": trimmed_item,
-                            "quantity": qty,
-                            "spent_kc": total_cost,
-                            "purchased_at": now,
-                        }));
-                    }
+                if !profile.cashshop_json.is_object() {
+                    profile.cashshop_json = json!({});
+                }
+                let cs_obj = profile.cashshop_json.as_object_mut().expect("cs object");
+                cs_obj.insert("walletKc".to_string(), json!(profile.kching_balance));
+
+                // Deduct paid_kching / bonus_kching proportionally when tracked
+                let prev_paid = cs_obj.get("paid_kching").and_then(Value::as_i64).unwrap_or(0);
+                let prev_bonus = cs_obj.get("bonus_kching").and_then(Value::as_i64).unwrap_or(0);
+                let spent_paid = prev_paid.min(total_order_cost);
+                let rem = total_order_cost - spent_paid;
+                let spent_bonus = prev_bonus.min(rem);
+                let next_paid = prev_paid - spent_paid;
+                let next_bonus = prev_bonus - spent_bonus;
+                if prev_paid > 0 || prev_bonus > 0 {
+                    cs_obj.insert("paid_kching".to_string(), json!(next_paid));
+                    cs_obj.insert("bonus_kching".to_string(), json!(next_bonus));
                 }
 
+                let auto_claimed = delivery_mode != CashShopDeliveryMode::Locker;
+                let mut created_entries = Vec::with_capacity(normalized.len());
+                let mut response_items = Vec::with_capacity(normalized.len());
+
+                let mut owned_nos: Vec<u64> = cs_obj
+                    .get("owned_product_nos")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+
+                {
+                    let locker_val = cs_obj
+                        .entry("locker".to_string())
+                        .or_insert_with(|| json!([]));
+                    if !locker_val.is_array() {
+                        *locker_val = json!([]);
+                    }
+                    let arr = locker_val.as_array_mut().expect("locker array");
+
+                    for (idx, line) in normalized.iter().enumerate() {
+                        let entry_id = format!("csl_{}_{}", &sha256_hex(tx_id.as_bytes())[..12], idx + 1);
+                        let record = json!({
+                            "entry_id": entry_id,
+                            "tx_id": tx_id,
+                            "item_id": line.item_id,
+                            "product_no": line.product_no,
+                            "product_id": line.product_id,
+                            "name": line.name,
+                            "category_label": line.category_label,
+                            "archetype": line.archetype,
+                            "hero_id": line.hero_id,
+                            "quantity": line.quantity,
+                            "unit_price_kc": line.price_kc,
+                            "spent_kc": line.line_total_kc,
+                            "delivery_mode": delivery_mode.as_str(),
+                            "claimed": auto_claimed,
+                            "gift_recipient": clean_recipient,
+                            "purchased_at": now,
+                        });
+                        if delivery_mode != CashShopDeliveryMode::Gift {
+                            arr.push(record.clone());
+                            if let Some(pno) = line.product_no {
+                                if pno > 0 && !owned_nos.contains(&pno) {
+                                    owned_nos.push(pno);
+                                }
+                            }
+                        }
+                        created_entries.push(record);
+                        response_items.push(json!({
+                            "entry_id": entry_id,
+                            "item_id": line.item_id,
+                            "product_no": line.product_no,
+                            "product_id": line.product_id,
+                            "name": line.name,
+                            "quantity": line.quantity,
+                            "unit_price_kc": line.price_kc,
+                            "spent_kc": line.line_total_kc,
+                            "claimed": auto_claimed,
+                        }));
+                    }
+
+                    // Keep locker bounded while NEVER evicting unclaimed entries
+                    if arr.len() > MAX_LOCKER_HISTORY {
+                        let mut unclaimed = Vec::new();
+                        let mut claimed = Vec::new();
+                        for entry in arr.drain(..) {
+                            if entry.get("claimed").and_then(Value::as_bool) == Some(false) {
+                                unclaimed.push(entry);
+                            } else {
+                                claimed.push(entry);
+                            }
+                        }
+                        let keep_claimed = MAX_LOCKER_HISTORY.saturating_sub(unclaimed.len());
+                        if claimed.len() > keep_claimed {
+                            let drop_n = claimed.len() - keep_claimed;
+                            claimed.drain(0..drop_n);
+                        }
+                        arr.extend(claimed);
+                        arr.extend(unclaimed);
+                    }
+                }
+                if owned_nos.len() > 2_000 {
+                    let drop_n = owned_nos.len() - 2_000;
+                    owned_nos.drain(0..drop_n);
+                }
+                cs_obj.insert("owned_product_nos".to_string(), json!(owned_nos));
+
+                let first_line = &normalized[0];
+                let total_qty: u32 = normalized
+                    .iter()
+                    .fold(0u32, |acc, l| acc.saturating_add(l.quantity));
                 let next_rev = profile.revision.saturating_add(1);
                 let receipt_hash = sha256_hex(
-                    format!("cashshop|{tx_id}|{}|{payload_sha256}|{next_rev}", principal.account_id)
-                        .as_bytes(),
+                    format!(
+                        "cashshop|{tx_id}|{}|{payload_sha256}|{next_rev}",
+                        principal.account_id
+                    )
+                    .as_bytes(),
                 );
                 let response_body = json!({
                     "ok": true,
                     "tx_id": tx_id,
                     "receipt_hash": receipt_hash,
                     "deduplicated": false,
-                    "item_id": trimmed_item,
-                    "quantity": qty,
-                    "spent_kc": total_cost,
+                    "item_id": first_line.item_id,
+                    "quantity": total_qty,
+                    "spent_kc": total_order_cost,
+                    "total_spent_kc": total_order_cost,
+                    "delivery_mode": delivery_mode.as_str(),
+                    "gift_recipient": clean_recipient,
+                    "items": response_items,
+                    "locker_entries": created_entries,
+                    "owned_product_nos": owned_nos,
                     "kching_balance": profile.kching_balance,
+                    "paid_kching": next_paid,
+                    "bonus_kching": next_bonus,
                     "revision": next_rev,
                 });
 
@@ -364,8 +622,184 @@ impl SettlementFinalityEngine {
                             .fetch_add(1, Ordering::Relaxed);
                         fabric.obs().record_cashshop_purchase(
                             &principal.account_id,
-                            total_cost.max(0) as u64,
+                            total_order_cost.max(0) as u64,
                         );
+                        SingleFlightOutcome::Success {
+                            status_code: 200,
+                            body: saved_outcome.response_body,
+                            receipt_hash: saved_outcome.receipt_hash,
+                        }
+                    }
+                    Err(e) => Self::error_to_outcome(&e),
+                }
+            })
+            .await;
+
+        Self::outcome_to_resolution(outcome, coalesced)
+    }
+
+    /// Server-authoritative idempotent Cash Locker claim (`POST /v1/cashshop/locker/claim`).
+    /// Atomically transitions one specific `entry_id` or all unclaimed entries (`claim_all = true`)
+    /// from `claimed: false` -> `claimed: true` in durable WAL finality so items can never be
+    /// double-claimed across reloads or devices.
+    pub async fn settle_cashshop_locker_claim(
+        &self,
+        fabric: &HeavensGameFabric,
+        principal: &Principal,
+        entry_id: Option<&str>,
+        claim_all: bool,
+        idempotency_key: Option<&str>,
+    ) -> Result<SettlementResolution, ServerError> {
+        let clean_entry = entry_id.map(str::trim).filter(|s| !s.is_empty());
+        if !claim_all && clean_entry.is_none() {
+            return Err(ServerError::Validation(
+                "Provide either entry_id or claim_all=true.".to_string(),
+            ));
+        }
+
+        let payload_sha256 = sha256_hex(
+            format!(
+                "cashshop_locker_claim|{}|{}|{}",
+                principal.account_id,
+                clean_entry.unwrap_or(""),
+                claim_all
+            )
+            .as_bytes(),
+        );
+        let tx_id = Self::resolve_tx_id(
+            "cashshop_locker_claim",
+            &principal.account_id,
+            idempotency_key,
+        );
+
+        if let Some(replayed) = self.check_durable_replay(fabric, &tx_id, &payload_sha256)? {
+            return Ok(replayed);
+        }
+
+        let (outcome, coalesced) = fabric
+            .workload()
+            .coordinator()
+            .run_single_flight(WorkloadLane::EconomyCashShop, &tx_id, || async {
+                match self.check_durable_replay(fabric, &tx_id, &payload_sha256) {
+                    Ok(Some(res)) => {
+                        return SingleFlightOutcome::Success {
+                            status_code: res.status_code,
+                            body: res.body,
+                            receipt_hash: res.receipt_hash,
+                        };
+                    }
+                    Err(e) => return Self::error_to_outcome(&e),
+                    Ok(None) => {}
+                }
+
+                let work_guard = match fabric.lifecycle_gate().try_enter_work() {
+                    Ok(g) => g,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                let _acc_lock = fabric.lock_account(&principal.account_id);
+                let mut profile = match fabric.ledger().get_or_init_profile(&principal.account_id) {
+                    Ok(p) => p,
+                    Err(e) => return Self::error_to_outcome(&e),
+                };
+
+                let now = Utc::now().to_rfc3339();
+                let mut claimed_entries: Vec<Value> = Vec::new();
+                let mut found_already_claimed = false;
+
+                if let Some(arr) = profile
+                    .cashshop_json
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut("locker"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for item in arr.iter_mut() {
+                        let Some(obj) = item.as_object_mut() else {
+                            continue;
+                        };
+                        let eid = obj
+                            .get("entry_id")
+                            .and_then(Value::as_str)
+                            .or_else(|| obj.get("tx_id").and_then(Value::as_str))
+                            .unwrap_or("");
+                        let is_claimed =
+                            obj.get("claimed").and_then(Value::as_bool).unwrap_or(false);
+                        let matches = if claim_all {
+                            !is_claimed
+                        } else {
+                            clean_entry == Some(eid)
+                        };
+                        if !matches {
+                            continue;
+                        }
+                        if is_claimed {
+                            found_already_claimed = true;
+                            continue;
+                        }
+                        obj.insert("claimed".to_string(), json!(true));
+                        obj.insert("claimed_at".to_string(), json!(now));
+                        claimed_entries.push(Value::Object(obj.clone()));
+                    }
+                }
+
+                if claimed_entries.is_empty() {
+                    drop(work_guard);
+                    if found_already_claimed {
+                        return SingleFlightOutcome::Error {
+                            status_code: 409,
+                            code: "already_claimed".to_string(),
+                            message: "Cash Locker entry has already been claimed.".to_string(),
+                        };
+                    }
+                    return SingleFlightOutcome::Error {
+                        status_code: 404,
+                        code: "not_found".to_string(),
+                        message: "No unclaimed Cash Locker entries found.".to_string(),
+                    };
+                }
+
+                let next_rev = profile.revision.saturating_add(1);
+                let receipt_hash = sha256_hex(
+                    format!(
+                        "locker_claim|{tx_id}|{}|{payload_sha256}|{next_rev}",
+                        principal.account_id
+                    )
+                    .as_bytes(),
+                );
+                let response_body = json!({
+                    "ok": true,
+                    "tx_id": tx_id,
+                    "receipt_hash": receipt_hash,
+                    "deduplicated": false,
+                    "claimed_count": claimed_entries.len(),
+                    "claimed_entries": claimed_entries,
+                    "kching_balance": profile.kching_balance,
+                    "revision": next_rev,
+                });
+
+                let durable_outcome = DurableTxOutcome {
+                    tx_id: tx_id.clone(),
+                    account_id: principal.account_id.clone(),
+                    scope: "cashshop_locker_claim".to_string(),
+                    payload_sha256: payload_sha256.clone(),
+                    status: SettlementStatus::Finalized,
+                    status_code: 200,
+                    response_body: response_body.clone(),
+                    wal_seq: 0,
+                    receipt_hash: receipt_hash.clone(),
+                    created_at: now.clone(),
+                    finalized_at: now,
+                };
+
+                let commit_res = fabric
+                    .ledger()
+                    .commit_profile_with_tx_outcome(profile, durable_outcome);
+                drop(work_guard);
+
+                match commit_res {
+                    Ok((_saved_profile, saved_outcome)) => {
+                        self.settled_transactions_total
+                            .fetch_add(1, Ordering::Relaxed);
                         SingleFlightOutcome::Success {
                             status_code: 200,
                             body: saved_outcome.response_body,

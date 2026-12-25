@@ -48,6 +48,10 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             "/v1/cashshop/purchase",
             post(routes_profile::cashshop_purchase),
         )
+        .route(
+            "/v1/cashshop/locker/claim",
+            post(routes_profile::cashshop_locker_claim),
+        )
         .route("/v1/economy/wish", post(routes_profile::economy_wish))
         .route(
             "/v1/economy/convert-kc",

@@ -633,14 +633,29 @@ impl HeavensGameFabric {
         if let Some(cuid) = selected_client_uid {
             profile.selected_client_uid = Some(cuid);
         }
-        if let Some(kc) = kching_balance {
-            profile.kching_balance = kc.clamp(0, 100_000_000);
-        }
+        // Authoritative financial invariant: client profile patches can NEVER overwrite
+        // `kching_balance` directly (K-Ching mutates exclusively via server-authoritative
+        // settlement engines: Cash Shop, IAP verify, KC->Astrals conversion, Promo, or Refund).
+        let _ignored_client_kching = kching_balance;
         if let Some(v) = inventory_json {
             profile.inventory_json = v;
         }
         if let Some(v) = cashshop_json {
-            profile.cashshop_json = v;
+            // Merge ONLY client-owned preference keys (e.g. wishlist, UI filters) while
+            // strictly preserving server-authoritative financial & order fields (`walletKc`,
+            // `paid_kching`, `bonus_kching`, `blessing_expires_at_ms`, `first_bonus_claimed_skus`,
+            // `redeemed_promo_codes`, `promo_history`, `locker`, `owned_product_nos`).
+            if !profile.cashshop_json.is_object() {
+                profile.cashshop_json = json!({});
+            }
+            if let (Some(dst), Some(src)) = (profile.cashshop_json.as_object_mut(), v.as_object()) {
+                for allowed_key in ["wishlist", "lastHeroFilter", "preferredStyleMode"] {
+                    if let Some(val) = src.get(allowed_key) {
+                        dst.insert(allowed_key.to_string(), val.clone());
+                    }
+                }
+                dst.insert("walletKc".to_string(), json!(profile.kching_balance));
+            }
         }
         if let Some(v) = economy_json {
             profile.economy_json = v;
@@ -830,7 +845,7 @@ impl HeavensGameFabric {
         let now = Utc::now().to_rfc3339();
         let cap = max_players.clamp(2, 8);
         let room_id = format!("spr_{}", Uuid::new_v4().simple());
-        let room_code = format!("HV-{}", &room_id[4..10].to_ascii_uppercase());
+        let room_code = format!("HV-{}", room_id[4..10].to_ascii_uppercase());
         let mut slots = Vec::with_capacity(8);
         for idx in 0..8 {
             let team = if idx < 4 { "red" } else { "blue" }.to_string();

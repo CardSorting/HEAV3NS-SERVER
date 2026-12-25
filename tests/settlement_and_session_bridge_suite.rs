@@ -460,3 +460,272 @@ async fn pass3_live_session_context_bridge_termination_and_abuse_campaign_detect
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn pass6_atomic_multi_item_cashshop_checkout_locker_claim_and_profile_financial_integrity() {
+    let tmp = std::env::temp_dir().join(format!(
+        "heav3ns_pass6_cashshop_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let (token, initial_kc, locker_entry_1) = {
+        let fabric = build_durable_fabric(&tmp);
+        let app = build_router(fabric.clone());
+
+        let (st, reg, _) = send_json(
+            &app,
+            "POST",
+            "/v1/auth/register",
+            None,
+            None,
+            None,
+            Some(json!({ "username": "wcruz_parity", "password": "StrongPass!2026" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let token = reg["token"].as_str().unwrap().to_string();
+        let initial_kc = reg["profile"]["kching_balance"].as_i64().unwrap();
+
+        // 1. Zero-price exploit payload MUST be rejected (closes old priceKc=0 bug!)
+        let (st_zero, _, _) = send_json(
+            &app,
+            "POST",
+            "/v1/cashshop/purchase",
+            Some(&token),
+            None,
+            Some("idem-zero-reject"),
+            Some(json!({ "item_id": "246700", "price_kc": 0, "quantity": 1 })),
+        )
+        .await;
+        assert_eq!(st_zero, StatusCode::BAD_REQUEST);
+
+        // 2. Atomic 6-item multi-category Fitting Room Look checkout (Costume + Package + Accessories + Pet)
+        //    succeeds in ONE WAL commit without tripping per_account_max_cashshop=4!
+        let batch_body = json!({
+            "delivery_mode": "equip",
+            "items": [
+                { "item_id": "246700", "product_no": 246700, "product_id": 246700, "name": "Chung Patissier Package", "category_label": "Costume Bundles", "archetype": "package", "hero_id": "chung", "price_kc": 9100, "quantity": 1 },
+                { "item_id": "246490", "product_no": 246490, "product_id": 246490, "name": "Patissier Cannon", "category_label": "Weapon", "archetype": "costume", "hero_id": "chung", "price_kc": 1800, "quantity": 1 },
+                { "item_id": "246500", "product_no": 246500, "product_id": 246500, "name": "Patissier Top", "category_label": "Top", "archetype": "costume", "hero_id": "chung", "price_kc": 1500, "quantity": 1 },
+                { "item_id": "117187", "product_no": 117187, "product_id": 117187, "name": "Wyvern Claw", "category_label": "Support", "archetype": "accessory", "hero_id": "all", "price_kc": 2000, "quantity": 1 },
+                { "item_id": "209050", "product_no": 209050, "product_id": 209050, "name": "Modern Glasses", "category_label": "Face", "archetype": "accessory", "hero_id": "all", "price_kc": 1200, "quantity": 1 },
+                { "item_id": "550000", "product_no": 550000, "product_id": 550000, "name": "Moby Chariot RT", "category_label": "Mounts", "archetype": "summon", "hero_id": "all", "price_kc": 4800, "quantity": 1 }
+            ]
+        });
+        let expected_batch_total = 9100 + 1800 + 1500 + 2000 + 1200 + 4800;
+
+        let (st_batch, batch_res, batch_hdrs) = send_json(
+            &app,
+            "POST",
+            "/v1/cashshop/purchase",
+            Some(&token),
+            None,
+            Some("idem-batch-look-01"),
+            Some(batch_body.clone()),
+        )
+        .await;
+        assert_eq!(st_batch, StatusCode::OK);
+        assert_eq!(batch_res["ok"], true);
+        assert_eq!(batch_res["total_spent_kc"], expected_batch_total);
+        assert_eq!(
+            batch_res["kching_balance"],
+            initial_kc - expected_batch_total
+        );
+        assert_eq!(batch_res["delivery_mode"], "equip");
+        assert_eq!(batch_res["locker_entries"].as_array().unwrap().len(), 6);
+        assert!(batch_res["locker_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["claimed"] == true));
+        assert_eq!(batch_res["owned_product_nos"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            batch_hdrs.get("x-heav3ns-work-status").unwrap(),
+            "committed_verified"
+        );
+
+        // Replay identical batch with same Idempotency-Key -> zero second charge
+        let (st_rep, rep_res, _) = send_json(
+            &app,
+            "POST",
+            "/v1/cashshop/purchase",
+            Some(&token),
+            None,
+            Some("idem-batch-look-01"),
+            Some(batch_body),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::OK);
+        assert_eq!(rep_res["deduplicated"], true);
+        assert_eq!(rep_res["kching_balance"], initial_kc - expected_batch_total);
+
+        // 3. Insufficient funds on a multi-item order fails atomically with ZERO partial debit
+        let bal_before_insuff = initial_kc - expected_batch_total;
+        let (st_insuff, _, _) = send_json(
+            &app,
+            "POST",
+            "/v1/cashshop/purchase",
+            Some(&token),
+            None,
+            Some("idem-batch-insuff"),
+            Some(json!({
+                "delivery_mode": "equip",
+                "items": [
+                    { "item_id": "cheap_acc", "product_no": 1, "price_kc": 500, "quantity": 1 },
+                    { "item_id": "ultra_costume", "product_no": 2, "price_kc": bal_before_insuff + 500, "quantity": 1 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_insuff, StatusCode::BAD_REQUEST);
+
+        // 4. Vault/Cart order (`delivery_mode: "locker"`) persists unclaimed entries + server-authoritative claim
+        let (st_cart, cart_res, _) = send_json(
+            &app,
+            "POST",
+            "/v1/cashshop/purchase",
+            Some(&token),
+            None,
+            Some("idem-cart-vault-01"),
+            Some(json!({
+                "delivery_mode": "locker",
+                "items": [
+                    { "item_id": "246510", "product_no": 246510, "name": "Chung Bottom", "archetype": "costume", "hero_id": "chung", "price_kc": 1500, "quantity": 1 },
+                    { "item_id": "246520", "product_no": 246520, "name": "Chung Gloves", "archetype": "costume", "hero_id": "chung", "price_kc": 900, "quantity": 1 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_cart, StatusCode::OK);
+        let cart_entries = cart_res["locker_entries"].as_array().unwrap();
+        assert_eq!(cart_entries.len(), 2);
+        assert!(cart_entries.iter().all(|e| e["claimed"] == false));
+        let locker_entry_1 = cart_entries[0]["entry_id"].as_str().unwrap().to_string();
+
+        // Claim entry #1 atomically
+        let (st_claim1, claim1_res, _) = send_json(
+            &app,
+            "POST",
+            "/v1/cashshop/locker/claim",
+            Some(&token),
+            None,
+            Some("idem-claim-1"),
+            Some(json!({ "entry_id": locker_entry_1 })),
+        )
+        .await;
+        assert_eq!(st_claim1, StatusCode::OK);
+        assert_eq!(claim1_res["claimed_count"], 1);
+
+        // Double-claim entry #1 with a NEW key fails closed with 409 Conflict
+        let (st_dup, _, _) = send_json(
+            &app,
+            "POST",
+            "/v1/cashshop/locker/claim",
+            Some(&token),
+            None,
+            Some("idem-claim-1-dup"),
+            Some(json!({ "entry_id": locker_entry_1 })),
+        )
+        .await;
+        assert_eq!(st_dup, StatusCode::CONFLICT);
+
+        // 5. Financial integrity: PUT /v1/profile/state CANNOT overwrite kching_balance or wipe locker/owned_product_nos!
+        let expected_final_kc = bal_before_insuff - 2400;
+        let (st_patch, patch_res, _) = send_json(
+            &app,
+            "PUT",
+            "/v1/profile/state",
+            Some(&token),
+            None,
+            None,
+            Some(json!({
+                "kching_balance": 99_999_999,
+                "cashshop_json": {
+                    "walletKc": 99_999_999,
+                    "locker": [],
+                    "owned_product_nos": [],
+                    "wishlist": [246700]
+                },
+                "inventory_json": {
+                    "version": 2,
+                    "ed": 10000,
+                    "activeHeroId": "chung",
+                    "bagItems": [{ "id": "cs_pkg_246700_246490", "tab": "costume", "name": "Patissier Cannon", "icon": "", "qty": 1, "equipSlot": "costume_weapon", "heroId": "chung" }],
+                    "equippedByHero": { "chung": { "costume_top": { "id": "cs_costume_246500", "tab": "costume", "name": "Patissier Top", "icon": "", "qty": 1, "equipSlot": "costume_top", "heroId": "chung" } } }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK);
+        assert_eq!(
+            patch_res["profile"]["kching_balance"], expected_final_kc,
+            "PUT /v1/profile/state must NEVER allow client kching_balance tampering"
+        );
+        assert_eq!(
+            patch_res["profile"]["cashshop_json"]["walletKc"],
+            expected_final_kc
+        );
+        assert_eq!(
+            patch_res["profile"]["cashshop_json"]["locker"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8,
+            "PUT /v1/profile/state must NEVER wipe server-authoritative locker entries"
+        );
+        assert_eq!(
+            patch_res["profile"]["cashshop_json"]["owned_product_nos"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+        assert_eq!(
+            patch_res["profile"]["cashshop_json"]["wishlist"],
+            json!([246700])
+        );
+
+        (token, expected_final_kc, locker_entry_1)
+    };
+
+    // 6. Cross-restart persistence proof: reopen ledger from disk, verify balance, inventory, locker, and claim_all!
+    {
+        let fabric2 = build_durable_fabric(&tmp);
+        let app2 = build_router(fabric2.clone());
+
+        let (st_get, prof_res, _) = send_json(
+            &app2,
+            "GET",
+            "/v1/profile/state",
+            Some(&token),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        assert_eq!(prof_res["profile"]["kching_balance"], initial_kc);
+        assert_eq!(
+            prof_res["profile"]["inventory_json"]["equippedByHero"]["chung"]["costume_top"]["id"],
+            "cs_costume_246500"
+        );
+        assert!(!locker_entry_1.is_empty());
+
+        // Claim remaining unclaimed locker entry (#2) after restart
+        let (st_all, all_res, _) = send_json(
+            &app2,
+            "POST",
+            "/v1/cashshop/locker/claim",
+            Some(&token),
+            None,
+            Some("idem-claim-all-post-restart"),
+            Some(json!({ "claim_all": true })),
+        )
+        .await;
+        assert_eq!(st_all, StatusCode::OK);
+        assert_eq!(all_res["claimed_count"], 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
