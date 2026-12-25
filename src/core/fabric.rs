@@ -658,7 +658,45 @@ impl HeavensGameFabric {
             }
         }
         if let Some(v) = economy_json {
-            profile.economy_json = v;
+            // Safely merge economy_json while preserving server-side wallet/pity keys
+            // so partial client patches can never strip `wallet` or break `POST /v1/economy/wish`.
+            if !profile.economy_json.is_object() {
+                profile.economy_json = json!({ "wallet": { "astrals": 0 } });
+            }
+            if let (Some(dst), Some(src)) = (profile.economy_json.as_object_mut(), v.as_object()) {
+                for (k, val) in src {
+                    if k == "wallet" {
+                        if let Some(src_wallet) = val.as_object() {
+                            let dst_wallet =
+                                dst.entry("wallet".to_string()).or_insert_with(|| json!({}));
+                            if !dst_wallet.is_object() {
+                                *dst_wallet = json!({});
+                            }
+                            if let Some(dw) = dst_wallet.as_object_mut() {
+                                for (wk, wv) in src_wallet {
+                                    if matches!(
+                                        wk.as_str(),
+                                        "astrals"
+                                            | "limitedVouchers"
+                                            | "standardTickets"
+                                            | "radiantStardust"
+                                            | "lumenShards"
+                                            | "blessingDaysRemaining"
+                                    ) {
+                                        if let Some(n) = wv.as_i64() {
+                                            dw.insert(wk.clone(), json!(n.max(0)));
+                                        }
+                                    } else if wk == "blessingClaimedTodayKey" {
+                                        dw.insert(wk.clone(), wv.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        dst.insert(k.clone(), val.clone());
+                    }
+                }
+            }
         }
         if let Some(v) = companions_json {
             profile.companions_json = v;

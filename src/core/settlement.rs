@@ -914,57 +914,153 @@ impl SettlementFinalityEngine {
                     Err(e) => return Self::error_to_outcome(&e),
                 };
 
-                let is_limited = trimmed_banner.contains("limited") || trimmed_banner.contains("event");
-                let ticket_field = if is_limited {
-                    "limitedVouchers"
-                } else {
-                    "standardTickets"
+                // Canonical per-banner wish rules matching client `bannerCatalog.ts` & `gachaMath.ts`
+                // (while preserving backwards-compatibility for legacy/test banner IDs).
+                let (ticket_field, single_cost_astrals, ten_cost_tickets, hard_pity, max_lifetime): (
+                    &str,
+                    i64,
+                    i64,
+                    u64,
+                    u64,
+                ) = match trimmed_banner {
+                    "ib_starlight_choir" => ("limitedVouchers", 160, 10, 90, 0),
+                    "companion_pets" => ("limitedVouchers", 160, 10, 80, 0),
+                    "companion_mounts" => ("limitedVouchers", 160, 10, 85, 0),
+                    "departure_skies" => ("standardTickets", 128, 8, 50, 50),
+                    "wanderers_atelier" => ("standardTickets", 160, 10, 90, 0),
+                    other
+                        if other.contains("limited") || other.contains("event") =>
+                    {
+                        ("limitedVouchers", 160, 10, 90, 0)
+                    }
+                    _ => ("standardTickets", 160, 10, 90, 0),
                 };
 
-                let wallet = profile
+                if !profile.economy_json.is_object() {
+                    profile.economy_json = json!({
+                        "wallet": {
+                            "astrals": 0,
+                            "limitedVouchers": 0,
+                            "standardTickets": 0,
+                            "radiantStardust": 0,
+                            "lumenShards": 0
+                        },
+                        "pity": {}
+                    });
+                }
+
+                // Enforce lifetime cap (e.g. 50-pull Welcome Departure banner) before deducting currency.
+                let prior_banner_total_pulls = profile
+                    .economy_json
+                    .get("pity")
+                    .and_then(|p| p.get(trimmed_banner))
+                    .and_then(|b| b.get("totalPulls"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if max_lifetime > 0 && prior_banner_total_pulls.saturating_add(u64::from(count)) > max_lifetime {
+                    let rem = max_lifetime.saturating_sub(prior_banner_total_pulls);
+                    return SingleFlightOutcome::Error {
+                        status_code: 400,
+                        code: "validation_error".to_string(),
+                        message: if rem == 0 {
+                            "This welcome banner has already reached its lifetime wish limit.".to_string()
+                        } else {
+                            format!("Only {rem} welcome wishes remain on '{trimmed_banner}'.")
+                        },
+                    };
+                }
+
+                let wallet_obj = profile
                     .economy_json
                     .as_object_mut()
-                    .and_then(|o| o.get_mut("wallet"))
-                    .and_then(|w| w.as_object_mut());
-                let Some(wallet_obj) = wallet else {
-                    return SingleFlightOutcome::Error {
-                        status_code: 500,
-                        code: "internal_error".to_string(),
-                        message: "Economy wallet missing from profile.".to_string(),
-                    };
-                };
+                    .expect("economy object")
+                    .entry("wallet".to_string())
+                    .or_insert_with(|| {
+                        json!({
+                            "astrals": 0,
+                            "limitedVouchers": 0,
+                            "standardTickets": 0,
+                            "radiantStardust": 0,
+                            "lumenShards": 0
+                        })
+                    });
+                if !wallet_obj.is_object() {
+                    *wallet_obj = json!({
+                        "astrals": 0,
+                        "limitedVouchers": 0,
+                        "standardTickets": 0,
+                        "radiantStardust": 0,
+                        "lumenShards": 0
+                    });
+                }
+                let wallet_obj = wallet_obj.as_object_mut().expect("wallet object");
 
-                let tickets = wallet_obj
-                    .get(ticket_field)
+                let limited_vouchers = wallet_obj
+                    .get("limitedVouchers")
                     .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(0);
+                let standard_tickets = wallet_obj
+                    .get("standardTickets")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .max(0);
+                let tickets = if ticket_field == "limitedVouchers" {
+                    limited_vouchers
+                } else {
+                    standard_tickets
+                };
                 let astrals = wallet_obj
                     .get("astrals")
                     .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(0);
 
-                let needed = i64::from(count);
+                let needed = if count == 10 { ten_cost_tickets } else { 1 };
                 let tickets_used = tickets.min(needed);
                 let shortfall = needed - tickets_used;
-                let astrals_needed = shortfall * 160;
+                let Some(astrals_needed) = shortfall.checked_mul(single_cost_astrals) else {
+                    return SingleFlightOutcome::Error {
+                        status_code: 400,
+                        code: "validation_error".to_string(),
+                        message: "Wish cost overflow.".to_string(),
+                    };
+                };
                 if astrals < astrals_needed {
                     return SingleFlightOutcome::Error {
                         status_code: 400,
                         code: "validation_error".to_string(),
                         message: format!(
-                            "Insufficient wish currency (need {astrals_needed} Astrals after {tickets_used} tickets)."
+                            "Insufficient wish currency (need {astrals_needed} Astrals after {tickets_used} tickets; have {astrals})."
                         ),
                     };
                 }
 
                 let new_tickets = tickets - tickets_used;
+                let new_limited = if ticket_field == "limitedVouchers" {
+                    new_tickets
+                } else {
+                    limited_vouchers
+                };
+                let new_standard = if ticket_field == "standardTickets" {
+                    new_tickets
+                } else {
+                    standard_tickets
+                };
                 let new_astrals = astrals - astrals_needed;
                 let mut stardust = wallet_obj
                     .get("radiantStardust")
                     .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(0);
+                let lumen_shards = wallet_obj
+                    .get("lumenShards")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .max(0);
 
-                wallet_obj.insert(ticket_field.to_string(), json!(new_tickets));
+                wallet_obj.insert("limitedVouchers".to_string(), json!(new_limited));
+                wallet_obj.insert("standardTickets".to_string(), json!(new_standard));
                 wallet_obj.insert("astrals".to_string(), json!(new_astrals));
 
                 // Deterministic server-authoritative pity rolls
@@ -974,11 +1070,14 @@ impl SettlementFinalityEngine {
                     .expect("economy object")
                     .entry("pity".to_string())
                     .or_insert_with(|| json!({}));
+                if !pity_root.is_object() {
+                    *pity_root = json!({});
+                }
                 let banner_pity = pity_root
                     .as_object_mut()
                     .expect("pity object")
                     .entry(trimmed_banner.to_string())
-                    .or_insert_with(|| json!({ "fiveStarPity": 0, "fourStarPity": 0 }));
+                    .or_insert_with(|| json!({ "fiveStarPity": 0, "fourStarPity": 0, "totalPulls": 0 }));
                 let mut five_pity = banner_pity
                     .get("fiveStarPity")
                     .and_then(|v| v.as_u64())
@@ -987,6 +1086,7 @@ impl SettlementFinalityEngine {
                     .get("fourStarPity")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
+                let next_total_pulls = prior_banner_total_pulls.saturating_add(u64::from(count));
 
                 let mut drops = Vec::with_capacity(count as usize);
                 for idx in 0..count {
@@ -997,7 +1097,7 @@ impl SettlementFinalityEngine {
                             .as_bytes(),
                     );
                     let roll_bucket = u32::from_str_radix(&seed_hex[..4], 16).unwrap_or(0) % 1000;
-                    let rarity = if five_pity >= 90 || roll_bucket < 12 {
+                    let rarity = if five_pity >= hard_pity || roll_bucket < 12 {
                         five_pity = 0;
                         four_pity = 0;
                         stardust += 10;
@@ -1023,6 +1123,7 @@ impl SettlementFinalityEngine {
                 if let Some(p_obj) = banner_pity.as_object_mut() {
                     p_obj.insert("fiveStarPity".to_string(), json!(five_pity));
                     p_obj.insert("fourStarPity".to_string(), json!(four_pity));
+                    p_obj.insert("totalPulls".to_string(), json!(next_total_pulls));
                 }
                 if let Some(w_obj) = profile
                     .economy_json
@@ -1031,6 +1132,7 @@ impl SettlementFinalityEngine {
                     .and_then(|w| w.as_object_mut())
                 {
                     w_obj.insert("radiantStardust".to_string(), json!(stardust));
+                    w_obj.insert("lumenShards".to_string(), json!(lumen_shards));
                 }
 
                 let now = Utc::now().to_rfc3339();
@@ -1050,12 +1152,15 @@ impl SettlementFinalityEngine {
                     "spent_astrals": astrals_needed,
                     "wallet": {
                         "astrals": new_astrals,
-                        ticket_field: new_tickets,
+                        "limitedVouchers": new_limited,
+                        "standardTickets": new_standard,
                         "radiantStardust": stardust,
+                        "lumenShards": lumen_shards,
                     },
                     "pity": {
                         "fiveStarPity": five_pity,
                         "fourStarPity": four_pity,
+                        "totalPulls": next_total_pulls,
                     },
                     "drops": drops,
                     "revision": next_rev,

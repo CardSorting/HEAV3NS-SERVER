@@ -729,3 +729,126 @@ async fn pass6_atomic_multi_item_cashshop_checkout_locker_claim_and_profile_fina
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn pass7_production_banner_wish_settlement_departure_discount_and_economy_merge_integrity() {
+    let tmp = std::env::temp_dir().join(format!(
+        "heav3ns_pass7_wish_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let fabric = build_durable_fabric(&tmp);
+    let app = build_router(fabric.clone());
+
+    let (st, reg, _) = send_json(
+        &app,
+        "POST",
+        "/v1/auth/register",
+        None,
+        None,
+        None,
+        Some(json!({ "username": "wish_tester", "password": "StrongPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let token = reg["token"].as_str().unwrap().to_string();
+    let start_astrals = reg["profile"]["economy_json"]["wallet"]["astrals"]
+        .as_i64()
+        .unwrap();
+    let start_limited = reg["profile"]["economy_json"]["wallet"]["limitedVouchers"]
+        .as_i64()
+        .unwrap();
+    let start_standard = reg["profile"]["economy_json"]["wallet"]["standardTickets"]
+        .as_i64()
+        .unwrap();
+    assert!(start_limited >= 2 && start_standard >= 10);
+
+    // 1. Production limited banners (`ib_starlight_choir`, `companion_pets`, `companion_mounts`)
+    //    MUST consume `limitedVouchers` (NOT `standardTickets`)!
+    let (st_ib, ib_res, _) = send_json(
+        &app,
+        "POST",
+        "/v1/economy/wish",
+        Some(&token),
+        None,
+        Some("idem-wish-ib-1"),
+        Some(json!({ "banner_id": "ib_starlight_choir", "count": 1 })),
+    )
+    .await;
+    assert_eq!(st_ib, StatusCode::OK);
+    assert_eq!(ib_res["spent_tickets"], 1);
+    assert_eq!(ib_res["spent_astrals"], 0);
+    assert_eq!(ib_res["wallet"]["limitedVouchers"], start_limited - 1);
+    assert_eq!(ib_res["wallet"]["standardTickets"], start_standard);
+
+    let (st_pets, pets_res, _) = send_json(
+        &app,
+        "POST",
+        "/v1/economy/wish",
+        Some(&token),
+        None,
+        Some("idem-wish-pets-1"),
+        Some(json!({ "banner_id": "companion_pets", "count": 1 })),
+    )
+    .await;
+    assert_eq!(st_pets, StatusCode::OK);
+    assert_eq!(pets_res["wallet"]["limitedVouchers"], start_limited - 2);
+    assert_eq!(pets_res["wallet"]["standardTickets"], start_standard);
+
+    // 2. `departure_skies` 10-pull MUST charge 8 standardTickets (20%-off welcome discount), leaving 2 standardTickets!
+    let (st_dep, dep_res, _) = send_json(
+        &app,
+        "POST",
+        "/v1/economy/wish",
+        Some(&token),
+        None,
+        Some("idem-wish-dep-10"),
+        Some(json!({ "banner_id": "departure_skies", "count": 10 })),
+    )
+    .await;
+    assert_eq!(st_dep, StatusCode::OK);
+    assert_eq!(dep_res["spent_tickets"], 8);
+    assert_eq!(dep_res["spent_astrals"], 0);
+    assert_eq!(dep_res["wallet"]["standardTickets"], start_standard - 8);
+    assert_eq!(dep_res["pity"]["totalPulls"], 10);
+
+    // 3. Partial `PUT /v1/profile/state` with `economy_json` missing `wallet` MUST preserve server `wallet`!
+    let (st_patch, patch_res, _) = send_json(
+        &app,
+        "PUT",
+        "/v1/profile/state",
+        Some(&token),
+        None,
+        None,
+        Some(json!({
+            "economy_json": {
+                "gacha": { "version": 2, "rollSeq": 12 }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK);
+    assert_eq!(
+        patch_res["profile"]["economy_json"]["wallet"]["astrals"],
+        start_astrals
+    );
+    assert_eq!(patch_res["profile"]["economy_json"]["gacha"]["rollSeq"], 12);
+
+    // 4. Subsequent wish on `companion_mounts` still works cleanly after partial patch (uses astrals since limitedVouchers=0)
+    let (st_mnt, mnt_res, _) = send_json(
+        &app,
+        "POST",
+        "/v1/economy/wish",
+        Some(&token),
+        None,
+        Some("idem-wish-mounts-1"),
+        Some(json!({ "banner_id": "companion_mounts", "count": 1 })),
+    )
+    .await;
+    assert_eq!(st_mnt, StatusCode::OK);
+    assert_eq!(mnt_res["spent_tickets"], 0);
+    assert_eq!(mnt_res["spent_astrals"], 160);
+    assert_eq!(mnt_res["wallet"]["astrals"], start_astrals - 160);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
