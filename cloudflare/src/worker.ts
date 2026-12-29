@@ -19,6 +19,7 @@ export {
   GameStreamHubDO,
   Heav3nsContainer,
   SingleFlightDO,
+  bridgeContainerWebSocket,
 } from "./durable_objects";
 export type { Env };
 
@@ -40,7 +41,9 @@ const l1NegativeTokenCache = new Map<string, number>();
 const rlShardCircuit = new Map<string, { failures: number; openUntilMs: number }>();
 const EDGE_READ_L1_MAX = 256;
 const EDGE_READ_TTL_MS = 5_000;
+const EDGE_BOOTSTRAP_TTL_MS = 60_000;
 const l1DirectoryCache = new Map<string, { body: string; expiresAtMs: number }>();
+let l1BootstrapCache: { body: string; expiresAtMs: number } | null = null;
 
 export function invalidateEdgeAuthCaches(): void {
   authCacheEpoch += 1;
@@ -101,12 +104,67 @@ function verifyEdgeCookieCsrf(request: Request, url: URL, env: Env): Response | 
   return null;
 }
 
-async function verifyBearerAtEdge(
+async function cacheVerifiedPrincipalAtEdge(
+  rawToken: string,
+  principal: { account_id: string; user_uid: number; username: string },
+  env: Env,
+  ttlMs = 60_000
+): Promise<void> {
+  const clean = rawToken.trim();
+  if (!clean || !principal.account_id) return;
+  const tokenHash = `sha256:${await sha256Hex(clean)}`;
+  const now = Date.now();
+  const entry: CachedPrincipal = {
+    account_id: principal.account_id,
+    user_uid: principal.user_uid,
+    username: principal.username,
+    expires_at_ms: now + ttlMs,
+  };
+  l1NegativeTokenCache.delete(tokenHash);
+  if (l1TokenCache.size >= 512) {
+    const oldest = l1TokenCache.keys().next().value;
+    if (oldest) l1TokenCache.delete(oldest);
+  }
+  l1TokenCache.set(tokenHash, entry);
+  if (env.TOKEN_CACHE) {
+    await env.TOKEN_CACHE.put(`tok:${tokenHash}`, JSON.stringify(entry), {
+      expirationTtl: Math.max(60, Math.ceil(ttlMs / 1000)),
+    }).catch(() => {});
+  }
+}
+
+async function evictBearerAtEdge(
   request: Request,
-  env: Env
-): Promise<CachedPrincipal | null> {
+  env: Env,
+  markNegative = false
+): Promise<void> {
   const auth = request.headers.get("authorization") ?? "";
   const raw = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!raw) return;
+  const tokenHash = `sha256:${await sha256Hex(raw)}`;
+  l1TokenCache.delete(tokenHash);
+  if (markNegative) {
+    if (l1NegativeTokenCache.size >= 4096) {
+      const oldest = l1NegativeTokenCache.keys().next().value;
+      if (oldest) l1NegativeTokenCache.delete(oldest);
+    }
+    l1NegativeTokenCache.set(tokenHash, Date.now() + 15_000);
+  }
+  if (env.TOKEN_CACHE) {
+    await env.TOKEN_CACHE.delete(`tok:${tokenHash}`).catch(() => {});
+  }
+}
+
+async function verifyBearerAtEdge(
+  request: Request,
+  env: Env,
+  url?: URL
+): Promise<CachedPrincipal | null> {
+  const auth = request.headers.get("authorization") ?? "";
+  let raw = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!raw && url && url.pathname.startsWith("/v1/world/ws/")) {
+    raw = (url.searchParams.get("token") ?? "").trim();
+  }
   if (!raw) return null;
 
   const tokenHash = `sha256:${await sha256Hex(raw)}`;
@@ -167,14 +225,6 @@ async function verifyBearerAtEdge(
       }
       return entry;
     }
-    // 15s bounded negative cache (4096 cap) to defeat invalid-token spray storms
-    if (startedEpoch === authCacheEpoch) {
-      if (l1NegativeTokenCache.size >= 4096) {
-        const oldest = l1NegativeTokenCache.keys().next().value;
-        if (oldest) l1NegativeTokenCache.delete(oldest);
-      }
-      l1NegativeTokenCache.set(tokenHash, now + 15_000);
-    }
   }
   return null;
 }
@@ -193,13 +243,15 @@ async function checkEdgeRateLimit(
   if (env.GAME_COORDINATION && !doCircuitOpen) {
     try {
       const stub = env.GAME_COORDINATION.get(env.GAME_COORDINATION.idFromName(shardId));
-      const resp = await stub.fetch(
-        new Request("http://coord.internal/rl/check", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ key: rlKey, max_requests: maxRequests, window_ms: windowMs, cost: 1 }),
-        })
-      );
+      const rlInit: RequestInit = {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: rlKey, max_requests: maxRequests, window_ms: windowMs, cost: 1 }),
+      };
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        rlInit.signal = AbortSignal.timeout(2500);
+      }
+      const resp = await stub.fetch(new Request("http://coord.internal/rl/check", rlInit));
       if (resp.ok) {
         rlShardCircuit.delete(shardId);
         const data = (await resp.json()) as { allowed?: boolean; retry_after_secs?: number };
@@ -394,7 +446,7 @@ export default {
 
     let resp: Response;
     try {
-      resp = await handleRoute(request, url, env);
+      resp = await handleRoute(request, url, env, _ctx);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       resp = edgeErrorJson(503, "edge_upstream_unavailable", `Edge error: ${msg}`);
@@ -497,12 +549,82 @@ export default {
   },
 };
 
-async function handleRoute(request: Request, url: URL, env: Env): Promise<Response> {
+async function handleRoute(
+  request: Request,
+  url: URL,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
   if (url.pathname === "/healthz") {
     return Response.json({
       ok: true,
       edge: "heav3ns-edge-fabric",
       runtime: env.HEAV3NS_RUNTIME ?? "heav3ns-native",
+    });
+  }
+
+  // Instant Edge-accelerated `/v1/bootstrap` + proactive background container pre-warm so
+  // players see `ONLINE` in <15ms on Title Screen while the container warms before they click Sign In!
+  if (url.pathname === "/v1/bootstrap" && request.method === "GET") {
+    const prewarmPrimary = () => {
+      if (!env.HEAV3NS_CONTAINER) return;
+      const stub = selectContainerStub(env, "/healthz");
+      const warmPromise = stub
+        .fetch(new Request("https://play.onjoysword.top/healthz", { method: "GET" }))
+        .catch(() => null);
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(warmPromise);
+      } else {
+        void warmPromise;
+      }
+    };
+    const now = Date.now();
+    if (l1BootstrapCache && l1BootstrapCache.expiresAtMs > now) {
+      prewarmPrimary();
+      return new Response(l1BootstrapCache.body, {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "public, max-age=30, stale-while-revalidate=60",
+          "x-heav3ns-edge-cache": "HIT-L1",
+        },
+      });
+    }
+    const edgeFallbackPayload = JSON.stringify({
+      ok: true,
+      service: "heav3ns-server",
+      online_mode: true,
+      asset_base_url:
+        env.HEAV3NS_PUBLIC_ASSET_BASE_URL || `${url.origin}/v1/assets`,
+      capabilities: {
+        auth_sessions: true,
+        cloud_profile_sync: true,
+        knc_tcp_tunnel: "/v1/tcp-tunnel/9300",
+        knc_udp_tunnel: "/v1/udp-tunnel/9401",
+        live_sse_stream: "/v1/events/stream",
+        guilds: true,
+        sparring_rooms: true,
+        pvp_queue: "/v1/pvp/arena/enqueue",
+        dungeon_queue: "/api/dungeon/queue",
+      },
+      release_policy: {
+        initial_release_pvp_disabled: true,
+        sparring_stage_combat_enabled: true,
+        dungeon_combat_enabled: true,
+      },
+    });
+    l1BootstrapCache = {
+      body: edgeFallbackPayload,
+      expiresAtMs: now + EDGE_BOOTSTRAP_TTL_MS,
+    };
+    prewarmPrimary();
+    return new Response(edgeFallbackPayload, {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "public, max-age=30, stale-while-revalidate=60",
+        "x-heav3ns-edge-cache": "EDGE-FASTPATH",
+      },
     });
   }
 
@@ -532,23 +654,64 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
       if (!obj) {
         return edgeErrorJson(404, "not_found", "No durable ledger snapshot stored yet.");
       }
-      return new Response(obj.body, {
-        status: 200,
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-        },
+      const hdrs = new Headers({
+        "content-type": obj.httpMetadata?.contentType ?? "application/json; charset=utf-8",
+        "cache-control": "no-store",
       });
+      if (obj.customMetadata?.encoding) {
+        hdrs.set("x-heav3ns-snapshot-encoding", obj.customMetadata.encoding);
+      }
+      if (obj.customMetadata?.wal_seq) {
+        hdrs.set("x-heav3ns-snapshot-wal-seq", obj.customMetadata.wal_seq);
+      }
+      return new Response(obj.body, { status: 200, headers: hdrs });
     }
     if (request.method === "PUT") {
       const body = await request.arrayBuffer();
       if (body.byteLength === 0 || body.byteLength > 32 * 1024 * 1024) {
         return edgeErrorJson(400, "invalid_snapshot", "Snapshot size out of bounds.");
       }
+      const encoding = (request.headers.get("x-heav3ns-snapshot-encoding") ?? "").trim().toLowerCase();
+      // Monotonicity / anti-wipe guard: never allow a lower wal_seq snapshot (e.g. an accidental
+      // empty cold-boot container) to overwrite a higher-wal_seq durable R2 snapshot.
+      const headerWalSeq = Number(request.headers.get("x-heav3ns-snapshot-wal-seq") ?? "");
+      let incomingWalSeq = Number.isFinite(headerWalSeq) && headerWalSeq >= 0 ? Math.trunc(headerWalSeq) : -1;
+      if (incomingWalSeq < 0 && encoding !== "gzip") {
+        try {
+          const headProbe = new TextDecoder().decode(body.slice(0, Math.min(256, body.byteLength)));
+          const m = headProbe.match(/"wal_seq"\s*:\s*(\d+)/);
+          if (m) incomingWalSeq = Number.parseInt(m[1], 10);
+        } catch {
+          // ignore probe parse error
+        }
+      }
+      const forceOverwrite = request.headers.get("x-heav3ns-snapshot-force") === "1";
+      if (!forceOverwrite && incomingWalSeq >= 0 && typeof env.ARTIFACTS.head === "function") {
+        const existingHead = await env.ARTIFACTS.head(snapKey).catch(() => null);
+        const existingSeq = Number(existingHead?.customMetadata?.wal_seq ?? "");
+        if (Number.isFinite(existingSeq) && existingSeq > incomingWalSeq) {
+          return edgeErrorJson(
+            409,
+            "snapshot_wal_seq_regression",
+            `Rejected snapshot regression (incoming wal_seq=${incomingWalSeq} < stored wal_seq=${existingSeq}).`
+          );
+        }
+      }
+      const customMetadata: Record<string, string> = {};
+      if (incomingWalSeq >= 0) customMetadata.wal_seq = String(incomingWalSeq);
+      if (encoding === "gzip") customMetadata.encoding = "gzip";
       await env.ARTIFACTS.put(snapKey, body, {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
+        httpMetadata: {
+          contentType: encoding === "gzip" ? "application/gzip" : "application/json; charset=utf-8",
+        },
+        ...(Object.keys(customMetadata).length > 0 ? { customMetadata } : {}),
       });
-      return Response.json({ ok: true, bytes: body.byteLength });
+      return Response.json({
+        ok: true,
+        bytes: body.byteLength,
+        wal_seq: incomingWalSeq >= 0 ? incomingWalSeq : null,
+        encoding: encoding === "gzip" ? "gzip" : "identity",
+      });
     }
     return edgeErrorJson(405, "method_not_allowed", "Only GET and PUT are supported.");
   }
@@ -796,7 +959,16 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     const rawKey = url.pathname.startsWith("/v1/assets/")
       ? url.pathname.slice("/v1/assets/".length)
       : url.pathname.slice("/staging/assets/".length);
-    const key = decodeURIComponent(rawKey);
+    let key = decodeURIComponent(rawKey);
+    // Self-heal double-prefixed CDN asset URLs from cached older clients
+    // (e.g. `/v1/assets/https://play.onjoysword.top/v1/assets/cashshop/...` -> `cashshop/...`).
+    if (/^https?:\/\//i.test(key)) {
+      const nestedMarker = key.indexOf("/v1/assets/");
+      if (nestedMarker !== -1) {
+        key = key.slice(nestedMarker + "/v1/assets/".length);
+      }
+    }
+    key = key.replace(/^\/+/, "");
     const r2Hit = await handlePublicAssetFromR2(request, env, key);
     if (r2Hit) return r2Hit;
   }
@@ -854,12 +1026,15 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     }
   }
 
-  // Invalidate isolate L1 auth caches on logout or revoke-all
+  // Invalidate isolate L1 & KV auth caches on logout, revoke-all, account deletion, or admin containment
   if (
-    (url.pathname === "/v1/auth/logout" || url.pathname === "/v1/auth/revoke-all") &&
-    request.method === "POST"
+    ((url.pathname === "/v1/auth/logout" || url.pathname === "/v1/auth/revoke-all") &&
+      request.method === "POST") ||
+    (url.pathname === "/v1/auth/account" && request.method === "DELETE") ||
+    (url.pathname.startsWith("/v1/admin/accounts/") && request.method === "POST")
   ) {
     invalidateEdgeAuthCaches();
+    await evictBearerAtEdge(request, env, false);
   }
 
   // Edge SSE stream subscription routed directly to GameStreamHubDO when topic is specified
@@ -894,7 +1069,7 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
   // Strip caller-supplied untrusted internal headers BEFORE edge auth injects verified headers!
   const forwardedHeaders = new Headers(request.headers);
   stripUntrustedInternalHeaders(forwardedHeaders);
-  const edgePrincipal = await verifyBearerAtEdge(request, env);
+  const edgePrincipal = await verifyBearerAtEdge(request, env, url);
   if (edgePrincipal && env.HEAV3NS_INTERNAL_SECRET) {
     forwardedHeaders.set("x-heav3ns-internal-secret", env.HEAV3NS_INTERNAL_SECRET);
     forwardedHeaders.set("x-heav3ns-account-id", edgePrincipal.account_id);
@@ -906,6 +1081,26 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
   // A-EDGE-03: Allow single retry on container eviction (502/503/504) ONLY for GET/HEAD or
   // explicitly idempotent settlement POSTs carrying Idempotency-Key.
   const containerStub = selectContainerStub(env, url.pathname);
+  const isWebSocketUpgrade = (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
+  if (isWebSocketUpgrade) {
+    const buildWsReq = (isRetry: boolean) => {
+      const hdrs = new Headers(forwardedHeaders);
+      if (isRetry) hdrs.set("x-heav3ns-container-retry", "1");
+      return new Request(request.url, {
+        method: request.method,
+        headers: hdrs,
+      });
+    };
+    try {
+      const wsResp = await containerStub.fetch(buildWsReq(false));
+      if (wsResp.status === 502 || wsResp.status === 503 || wsResp.status === 504) {
+        return containerStub.fetch(buildWsReq(true));
+      }
+      return wsResp;
+    } catch {
+      return containerStub.fetch(buildWsReq(true));
+    }
+  }
   const idemKey = request.headers.get("idempotency-key")?.trim() ?? "";
   const isIdempotentSettlement =
     request.method === "POST" &&
@@ -917,8 +1112,15 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
       url.pathname === "/v1/iap/google/verify" ||
       url.pathname === "/v1/iap/promo/redeem") &&
     idemKey.length > 0;
+  const isSafeAuthOrCas =
+    (request.method === "POST" &&
+      (url.pathname === "/v1/auth/login" || url.pathname === "/v1/auth/logout")) ||
+    (request.method === "PUT" && url.pathname === "/v1/profile/sync");
   const canRetryEviction =
-    request.method === "GET" || request.method === "HEAD" || isIdempotentSettlement;
+    request.method === "GET" ||
+    request.method === "HEAD" ||
+    isSafeAuthOrCas ||
+    isIdempotentSettlement;
 
   const bodyBuf =
     request.method === "GET" || request.method === "HEAD"
@@ -1002,6 +1204,38 @@ async function handleRoute(request: Request, url: URL, env: Env): Promise<Respon
     let resp = await containerStub.fetch(makeReq(false));
     if (canRetryEviction && (resp.status === 502 || resp.status === 503 || resp.status === 504)) {
       resp = await containerStub.fetch(makeReq(true));
+    }
+    // Negative-cache confirmed 401 Bearer tokens (defeats invalid-token spray without poisoning
+    // valid tokens when D1 auth_sessions mirror is not populated) and warm L1/KV on login/register.
+    if (resp.status === 401 && request.headers.has("authorization")) {
+      await evictBearerAtEdge(request, env, true);
+    } else if (
+      (resp.status === 200 || resp.status === 201) &&
+      (url.pathname === "/v1/auth/login" || url.pathname === "/v1/auth/register")
+    ) {
+      const cloned = resp.clone();
+      const authPayload = (await cloned.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: string;
+        account?: { account_id?: string; user_uid?: number; username?: string };
+      } | null;
+      if (
+        authPayload?.ok &&
+        typeof authPayload.token === "string" &&
+        authPayload.account?.account_id &&
+        typeof authPayload.account.user_uid === "number" &&
+        typeof authPayload.account.username === "string"
+      ) {
+        await cacheVerifiedPrincipalAtEdge(
+          authPayload.token,
+          {
+            account_id: authPayload.account.account_id,
+            user_uid: authPayload.account.user_uid,
+            username: authPayload.account.username,
+          },
+          env
+        );
+      }
     }
     if (resp.status === 409) {
       invalidateEdgeDirectoryCache();

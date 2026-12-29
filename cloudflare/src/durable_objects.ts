@@ -90,6 +90,93 @@ export class SingleFlightDO {
   }
 }
 
+const CONTAINER_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
+
+interface CloudflareWebSocket extends WebSocket {
+  accept?: () => void;
+}
+
+function normalizeWsCloseCode(code: number): number {
+  if (
+    !Number.isInteger(code) ||
+    code < 1000 ||
+    code >= 5000 ||
+    code === 1004 ||
+    code === 1005 ||
+    code === 1006 ||
+    code === 1015
+  ) {
+    return 1000;
+  }
+  return code;
+}
+
+/**
+ * Bridges a Container WebSocket upgrade through the Durable Object via `WebSocketPair`.
+ * Per Cloudflare Containers runtime rules, a pass-through WebSocket does NOT keep the
+ * container alive past its inactivity timeout; accepting both ends inside the DO keeps
+ * active multiplayer town rooms (`WorldInstanceHub`) alive for as long as players are connected.
+ */
+export function bridgeContainerWebSocket(response: Response): Response {
+  const upstream = (response as Response & { webSocket?: CloudflareWebSocket }).webSocket;
+  if (!upstream) return response;
+  const pair = new WebSocketPair();
+  const client = pair[0] as CloudflareWebSocket;
+  const server = pair[1] as CloudflareWebSocket;
+
+  upstream.binaryType = "arraybuffer";
+  server.binaryType = "arraybuffer";
+  upstream.accept?.();
+  server.accept?.();
+
+  let closed = false;
+  const safeClose = (sock: CloudflareWebSocket, code: number, reason: string) => {
+    try {
+      sock.close(normalizeWsCloseCode(code), reason);
+    } catch {
+      // already closed
+    }
+  };
+
+  const relay = (from: CloudflareWebSocket, to: CloudflareWebSocket) => {
+    from.addEventListener("message", (event: MessageEvent) => {
+      if (closed) return;
+      try {
+        to.send(event.data as string | ArrayBuffer);
+      } catch {
+        closed = true;
+        safeClose(from, 1011, "peer_closed");
+        safeClose(to, 1011, "peer_closed");
+      }
+    });
+    from.addEventListener("close", (event: CloseEvent) => {
+      if (closed) return;
+      closed = true;
+      safeClose(to, event.code, event.reason ?? "");
+    });
+    from.addEventListener("error", () => {
+      if (closed) return;
+      closed = true;
+      safeClose(to, 1011, "upstream_error");
+      safeClose(from, 1011, "upstream_error");
+    });
+  };
+
+  relay(server, upstream);
+  relay(upstream, server);
+
+  const headers = new Headers();
+  const protocol = response.headers.get("sec-websocket-protocol");
+  if (protocol) {
+    headers.set("sec-websocket-protocol", protocol);
+  }
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+    headers,
+  } as ResponseInit & { webSocket: WebSocket });
+}
+
 export class Heav3nsContainer {
   private state: DurableObjectState;
   private env: Env;
@@ -100,9 +187,18 @@ export class Heav3nsContainer {
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
     this.env = env;
+    const container = state.container;
+    if (container?.running && typeof container.setInactivityTimeout === "function") {
+      const arm = () => container.setInactivityTimeout!(CONTAINER_INACTIVITY_TIMEOUT_MS).catch(() => {});
+      if (typeof state.blockConcurrencyWhile === "function") {
+        void state.blockConcurrencyWhile(arm);
+      } else {
+        void arm();
+      }
+    }
   }
 
-  private buildForwardedRequest(request: Request): Request {
+  private buildForwardedRequest(request: Request, bufferedBody?: ArrayBuffer): Request {
     const incoming = new URL(request.url);
     const fwdHeaders = new Headers(request.headers);
     fwdHeaders.delete("x-heav3ns-skip-if-stopped");
@@ -112,8 +208,9 @@ export class Heav3nsContainer {
     if (!this.env.LOCAL_CONTAINER_URL || !fwdHeaders.has("x-forwarded-proto")) {
       fwdHeaders.set("x-forwarded-proto", incoming.protocol.replace(/:$/, "") || "https");
     }
-    const targetUrl = new URL(incoming.toString());
-    targetUrl.protocol = "http:";
+    // Canonical Cloudflare Containers TCP port forwarding URL (`http://container/...` with external Host stripped)
+    const targetUrl = new URL(incoming.pathname + incoming.search, "http://container");
+    fwdHeaders.delete("host");
     const isWs = (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
     if (isWs) {
       return new Request(targetUrl.toString(), {
@@ -122,13 +219,14 @@ export class Heav3nsContainer {
       });
     }
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    const bodyPayload = hasBody ? (bufferedBody !== undefined ? bufferedBody : request.body) : undefined;
     const init: RequestInit & { duplex?: "half" } = {
       method: request.method,
       headers: fwdHeaders,
-      body: hasBody ? request.body : undefined,
+      body: bodyPayload,
       redirect: "manual",
     };
-    if (hasBody && request.body) {
+    if (hasBody && bufferedBody === undefined && request.body) {
       init.duplex = "half";
     }
     return new Request(targetUrl.toString(), init);
@@ -169,17 +267,32 @@ export class Heav3nsContainer {
             const val = this.env[key];
             if (val) envVars[key] = val;
           }
-          try {
-            await container.start({ enableInternet: true, env: envVars });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!/already running/i.test(msg)) throw err;
+          for (let startAttempt = 0; startAttempt < 3; startAttempt += 1) {
+            try {
+              await container.start({ enableInternet: true, env: envVars });
+              break;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/already running/i.test(msg)) break;
+              if (startAttempt < 2 && /stopping|shutting down|busy|starting/i.test(msg)) {
+                await new Promise((r) => setTimeout(r, 400 * (startAttempt + 1)));
+                continue;
+              }
+              throw err;
+            }
           }
+        }
+        if (typeof container.setInactivityTimeout === "function") {
+          await container.setInactivityTimeout(CONTAINER_INACTIVITY_TIMEOUT_MS).catch(() => {});
         }
         const port = container.getTcpPort(8080);
         for (let attempt = 0; attempt < 50; attempt += 1) {
           try {
-            const probe = await port.fetch("http://container/healthz");
+            const probeInit =
+              typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+                ? { signal: AbortSignal.timeout(1500) }
+                : undefined;
+            const probe = await port.fetch("http://container/healthz", probeInit);
             if (probe.ok) {
               this.tcpPort = port;
               this.ready = true;
@@ -212,13 +325,38 @@ export class Heav3nsContainer {
       return fetch(new Request(target.toString(), request));
     }
 
-    const fwdReq = this.buildForwardedRequest(request);
+    const pathname = new URL(request.url).pathname;
+    const isSafeAuthOrCas =
+      (request.method === "POST" &&
+        (pathname === "/v1/auth/login" ||
+          pathname === "/v1/auth/logout" ||
+          Boolean(request.headers.get("idempotency-key")?.trim()))) ||
+      (request.method === "PUT" && pathname === "/v1/profile/sync");
+    const isSafeRetry =
+      request.method === "GET" ||
+      request.method === "HEAD" ||
+      (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket" ||
+      isSafeAuthOrCas;
+    const bufferedBody = isSafeAuthOrCas ? await request.arrayBuffer() : undefined;
+    const wasReady = this.ready;
     try {
       const port = await this.ensureBooted();
-      return await port.fetch(fwdReq);
+      const resp = await port.fetch(this.buildForwardedRequest(request, bufferedBody));
+      if ((resp as Response & { webSocket?: WebSocket }).webSocket) {
+        return bridgeContainerWebSocket(resp);
+      }
+      return resp;
     } catch (err) {
       this.ready = false;
       this.tcpPort = null;
+      if (wasReady && isSafeRetry) {
+        const freshPort = await this.ensureBooted();
+        const retryResp = await freshPort.fetch(this.buildForwardedRequest(request, bufferedBody));
+        if ((retryResp as Response & { webSocket?: WebSocket }).webSocket) {
+          return bridgeContainerWebSocket(retryResp);
+        }
+        return retryResp;
+      }
       throw err;
     }
   }

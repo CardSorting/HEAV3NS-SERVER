@@ -46,12 +46,26 @@ pub struct CreateSparringPayload {
     pub scenario: Option<String>,
     pub stage_slug: Option<String>,
     pub max_players: Option<usize>,
+    #[serde(default)]
+    pub rp_room_only: bool,
+    #[serde(default)]
+    pub is_ai_harness: bool,
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct JoinSparringPayload {
     pub nickname: String,
     pub hero_id: String,
+    #[serde(default)]
+    pub preferred_slot: Option<usize>,
+    #[serde(default)]
+    pub rp_room_only: bool,
+    #[serde(default)]
+    pub is_ai_harness: bool,
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,6 +175,18 @@ pub async fn list_sparring_rooms(State(fabric): State<HeavensGameFabric>) -> Res
     json_ok(json!({ "ok": true, "rooms": fabric.ledger().list_sparring_rooms() }))
 }
 
+pub async fn get_sparring_room(
+    State(fabric): State<HeavensGameFabric>,
+    Path(room_id): Path<String>,
+) -> Response {
+    match fabric.ledger().get_sparring_room(&room_id) {
+        Some(room) => json_ok(json!({ "ok": true, "room": room })),
+        None => error_response(crate::domain::error::ServerError::NotFound(
+            "Sparring/RP room not found.".to_string(),
+        )),
+    }
+}
+
 pub async fn create_sparring_room(
     State(fabric): State<HeavensGameFabric>,
     headers: HeaderMap,
@@ -170,20 +196,45 @@ pub async fn create_sparring_room(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
+    let enforce_rp = req.rp_room_only || req.is_ai_harness;
+    let mode = if enforce_rp {
+        "roleplay_room"
+    } else {
+        req.mode.as_deref().unwrap_or("free_training")
+    };
+    let channel_id = if enforce_rp {
+        req.channel_id.as_deref().unwrap_or("PCC_ROLEPLAY")
+    } else {
+        req.channel_id.as_deref().unwrap_or("PCC_FREE")
+    };
+    let max_players = if enforce_rp {
+        req.max_players.unwrap_or(4).clamp(2, 4)
+    } else {
+        req.max_players.unwrap_or(8)
+    };
     match fabric.create_sparring_room(
         &principal,
         &req.host_nickname,
         &req.host_hero_id,
-        req.channel_id.as_deref().unwrap_or("PCC_FREE"),
-        req.mode.as_deref().unwrap_or("free_training"),
+        channel_id,
+        mode,
         req.theme.as_deref().unwrap_or("fantasy"),
-        req.mood.as_deref().unwrap_or("cozy"),
+        req.mood.as_deref().unwrap_or("twilight"),
         &req.title,
         req.scenario.as_deref().unwrap_or(""),
-        req.stage_slug.as_deref().unwrap_or("ruben_training"),
-        req.max_players.unwrap_or(8),
+        req.stage_slug.as_deref().unwrap_or("training_room"),
+        max_players,
     ) {
-        Ok(room) => json_ok(json!({ "ok": true, "room": room })),
+        Ok(room) => {
+            let final_room = if req.is_ai_harness || req.model_id.is_some() {
+                fabric
+                    .tag_sparring_host_slot(&room.room_id, req.is_ai_harness, req.model_id)
+                    .unwrap_or(room)
+            } else {
+                room
+            };
+            json_ok(json!({ "ok": true, "room": final_room }))
+        }
         Err(e) => error_response(e),
     }
 }
@@ -198,7 +249,31 @@ pub async fn join_sparring_room(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
-    match fabric.join_sparring_room(&principal, &room_id, &req.nickname, &req.hero_id) {
+    match fabric.join_sparring_room_with_options(
+        &principal,
+        &room_id,
+        &req.nickname,
+        &req.hero_id,
+        req.preferred_slot,
+        req.rp_room_only,
+        req.is_ai_harness,
+        req.model_id,
+    ) {
+        Ok(room) => json_ok(json!({ "ok": true, "room": room })),
+        Err(e) => error_response(e),
+    }
+}
+
+pub async fn leave_sparring_room(
+    State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+) -> Response {
+    let principal = match require_principal(&fabric, &headers) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    match fabric.leave_sparring_room(&principal, &room_id) {
         Ok(room) => json_ok(json!({ "ok": true, "room": room })),
         Err(e) => error_response(e),
     }

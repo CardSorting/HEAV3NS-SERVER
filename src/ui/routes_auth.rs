@@ -31,7 +31,14 @@ pub async fn legacy_register(
     State(fabric): State<HeavensGameFabric>,
     Json(req): Json<CredentialsPayload>,
 ) -> Response {
-    match fabric.register_account(&req.username, &req.password) {
+    let fabric_blocking = fabric.clone();
+    let username = req.username;
+    let password = req.password;
+    let result =
+        tokio::task::spawn_blocking(move || fabric_blocking.register_account(&username, &password))
+            .await
+            .unwrap_or_else(|e| Err(ServerError::Internal(format!("auth worker error: {e}"))));
+    match result {
         Ok((acc, token)) => (
             StatusCode::CREATED,
             Json(json!({
@@ -62,7 +69,15 @@ pub async fn register(
     Json(req): Json<CredentialsPayload>,
 ) -> Response {
     let client_ip = extract_client_ip(&headers);
-    match fabric.register_account_with_ip(&req.username, &req.password, &client_ip) {
+    let fabric_blocking = fabric.clone();
+    let username = req.username;
+    let password = req.password;
+    let result = tokio::task::spawn_blocking(move || {
+        fabric_blocking.register_account_with_ip(&username, &password, &client_ip)
+    })
+    .await
+    .unwrap_or_else(|e| Err(ServerError::Internal(format!("auth worker error: {e}"))));
+    match result {
         Ok((acc, token)) => {
             let profile = fabric.ledger().get_or_init_profile(&acc.account_id).ok();
             (
@@ -92,7 +107,15 @@ pub async fn login(
     Json(req): Json<CredentialsPayload>,
 ) -> Response {
     let client_ip = extract_client_ip(&headers);
-    match fabric.login_account(&req.username, &req.password, &client_ip) {
+    let fabric_blocking = fabric.clone();
+    let username = req.username;
+    let password = req.password;
+    let result = tokio::task::spawn_blocking(move || {
+        fabric_blocking.login_account(&username, &password, &client_ip)
+    })
+    .await
+    .unwrap_or_else(|e| Err(ServerError::Internal(format!("auth worker error: {e}"))));
+    match result {
         Ok((acc, token)) => {
             let profile = fabric.ledger().get_or_init_profile(&acc.account_id).ok();
             json_ok(json!({

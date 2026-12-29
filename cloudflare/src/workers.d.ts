@@ -18,6 +18,7 @@ interface R2Object {
   etag: string;
   size: number;
   httpMetadata?: { contentType?: string; cacheControl?: string };
+  customMetadata?: Record<string, string>;
 }
 
 interface R2ObjectBody extends R2Object {
@@ -35,7 +36,10 @@ interface R2Bucket {
   put(
     key: string,
     value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string,
-    options?: { httpMetadata?: { contentType?: string; cacheControl?: string } }
+    options?: {
+      httpMetadata?: { contentType?: string; cacheControl?: string };
+      customMetadata?: Record<string, string>;
+    }
   ): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
 }
@@ -89,6 +93,7 @@ interface ContainerTcpPort {
 interface DurableObjectContainer {
   running: boolean;
   start(options?: { enableInternet?: boolean; env?: Record<string, string> }): void | Promise<void>;
+  setInactivityTimeout?(durationMs: number | bigint): Promise<void>;
   getTcpPort(port: number): ContainerTcpPort;
 }
 
@@ -96,6 +101,7 @@ interface DurableObjectState {
   storage: DurableObjectStorage;
   container?: DurableObjectContainer;
   waitUntil(promise: Promise<unknown>): void;
+  blockConcurrencyWhile?<T>(fn: () => Promise<T>): Promise<T>;
   acceptWebSocket(ws: WebSocket, tags?: string[]): void;
   getWebSockets(tag?: string): WebSocket[];
 }

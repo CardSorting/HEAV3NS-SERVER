@@ -369,17 +369,16 @@ impl IJobQueue for BroccoliJobQueue {
                         });
                         break;
                     }
-                    Some(false) => {
-                        // Still queued for another queue_name; put back
+                    Some(false)
                         if guard
                             .jobs
                             .get(&key.job_id)
-                            .is_some_and(|j| j.state == JobState::Queued)
-                        {
-                            deferred.push(key);
-                        }
+                            .is_some_and(|j| j.state == JobState::Queued) =>
+                    {
+                        // Still queued for another queue_name; put back
+                        deferred.push(key);
                     }
-                    None => {}
+                    Some(false) | None => {}
                 }
             }
             for item in deferred {

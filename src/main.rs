@@ -141,6 +141,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::process::exit(2);
 }
 
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "sigint_graceful_shutdown",
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => "sigterm_graceful_shutdown",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "sigint_graceful_shutdown"
+    }
+}
+
 async fn run_server(cfg: CliServeConfig) -> Result<(), Box<dyn std::error::Error>> {
     let fabric = build_fabric(cfg.runtime_cfg)?;
     WorldInstanceHub::ensure_tick_loop(Arc::clone(fabric.world_hub()));
@@ -167,10 +190,9 @@ async fn run_server(cfg: CliServeConfig) -> Result<(), Box<dyn std::error::Error
     let shutdown_fabric = fabric.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = shutdown_fabric
-                .transition_operational_mode(OperationalMode::Draining, "sigint_graceful_shutdown");
-            println!("heav3ns-server graceful drain complete.");
+            let reason = wait_for_shutdown_signal().await;
+            let _ = shutdown_fabric.transition_operational_mode(OperationalMode::Draining, reason);
+            println!("heav3ns-server graceful drain complete ({reason}).");
         })
         .await?;
 

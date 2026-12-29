@@ -4,7 +4,7 @@
 //! sparring/RP rooms, matchmaking, and KNC/UDP real-time hubs.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
@@ -370,6 +370,17 @@ impl HeavensGameFabric {
         }
 
         let Some(account) = self.ledger.find_account_by_username(raw_username) else {
+            // Constant-time anti-enumeration defense: execute a dummy Argon2id verify so
+            // nonexistent usernames do not return dramatically faster than wrong passwords.
+            static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+            let dummy = DUMMY_HASH.get_or_init(|| {
+                self.vault
+                    .hash_password("heav3ns_constant_time_dummy_secret_v1")
+                    .unwrap_or_default()
+            });
+            if !dummy.is_empty() {
+                let _ = self.vault.verify_password(password, dummy);
+            }
             self.telemetry.inc_auth_failure();
             self.obs.record_login(None, false);
             return Err(ServerError::Unauthorized(
@@ -882,16 +893,30 @@ impl HeavensGameFabric {
     ) -> Result<SparringRoomRecord, ServerError> {
         let now = Utc::now().to_rfc3339();
         let cap = max_players.clamp(2, 8);
+        let is_rp_room = mode.eq_ignore_ascii_case("roleplay_room");
+        let effective_cap = if is_rp_room { cap.min(4) } else { cap };
         let room_id = format!("spr_{}", Uuid::new_v4().simple());
         let room_code = format!("HV-{}", room_id[4..10].to_ascii_uppercase());
-        let mut slots = Vec::with_capacity(8);
-        for idx in 0..8 {
-            let team = if idx < 4 { "red" } else { "blue" }.to_string();
+        let slot_total = if is_rp_room { 4 } else { 8 };
+        let mut slots = Vec::with_capacity(slot_total);
+        for idx in 0..slot_total {
+            let team = if is_rp_room {
+                if idx < 2 {
+                    "red"
+                } else {
+                    "blue"
+                }
+            } else if idx < 4 {
+                "red"
+            } else {
+                "blue"
+            }
+            .to_string();
             let is_host = idx == 0;
             slots.push(SparringSlotRecord {
                 slot_index: idx,
                 team,
-                open: idx < cap,
+                open: idx < effective_cap,
                 occupant_account_id: if is_host {
                     Some(principal.account_id.clone())
                 } else {
@@ -909,6 +934,8 @@ impl HeavensGameFabric {
                 },
                 ready: is_host,
                 is_host,
+                is_ai_harness: false,
+                model_id: None,
             });
         }
         let room = SparringRoomRecord {
@@ -923,8 +950,8 @@ impl HeavensGameFabric {
             stage_slug: stage_slug.to_string(),
             host_account_id: principal.account_id.clone(),
             host_nickname: host_nickname.to_string(),
-            max_players: cap,
-            intrude_allowed: true,
+            max_players: effective_cap,
+            intrude_allowed: !is_rp_room,
             observers_allowed: true,
             slots,
             chronicles: Vec::new(),
@@ -940,6 +967,24 @@ impl HeavensGameFabric {
         Ok(saved)
     }
 
+    pub fn tag_sparring_host_slot(
+        &self,
+        room_id: &str,
+        is_ai_harness: bool,
+        model_id: Option<String>,
+    ) -> Result<SparringRoomRecord, ServerError> {
+        let _guard = self.locks.lock_key(room_id);
+        let mut room = self
+            .ledger
+            .get_sparring_room(room_id)
+            .ok_or_else(|| ServerError::NotFound("Sparring room not found.".to_string()))?;
+        if let Some(host_slot) = room.slots.first_mut() {
+            host_slot.is_ai_harness = is_ai_harness;
+            host_slot.model_id = model_id;
+        }
+        self.ledger.upsert_sparring_room(room)
+    }
+
     pub fn join_sparring_room(
         &self,
         principal: &Principal,
@@ -947,11 +992,34 @@ impl HeavensGameFabric {
         nickname: &str,
         hero_id: &str,
     ) -> Result<SparringRoomRecord, ServerError> {
+        self.join_sparring_room_with_options(
+            principal, room_id, nickname, hero_id, None, false, false, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_sparring_room_with_options(
+        &self,
+        principal: &Principal,
+        room_id: &str,
+        nickname: &str,
+        hero_id: &str,
+        preferred_slot: Option<usize>,
+        rp_room_only: bool,
+        is_ai_harness: bool,
+        model_id: Option<String>,
+    ) -> Result<SparringRoomRecord, ServerError> {
         let _guard = self.locks.lock_key(room_id);
         let mut room = self
             .ledger
             .get_sparring_room(room_id)
             .ok_or_else(|| ServerError::NotFound("Sparring room not found.".to_string()))?;
+        if (rp_room_only || is_ai_harness) && !room.mode.eq_ignore_ascii_case("roleplay_room") {
+            return Err(ServerError::Forbidden(format!(
+                "RP_ROOM_ONLY_POLICY: AI harness accounts may only occupy `roleplay_room` slots (room '{}' is mode='{}').",
+                room.room_id, room.mode
+            )));
+        }
         if room
             .slots
             .iter()
@@ -959,21 +1027,78 @@ impl HeavensGameFabric {
         {
             return Ok(room);
         }
-        let slot = room
-            .slots
-            .iter_mut()
-            .find(|s| s.open && s.occupant_account_id.is_none())
-            .ok_or_else(|| ServerError::Conflict("Sparring room is full.".to_string()))?;
+        let max_allowed_slot = if rp_room_only || is_ai_harness { 4 } else { 8 };
+        let slot = if let Some(pref) = preferred_slot {
+            if pref >= max_allowed_slot {
+                return Err(ServerError::Forbidden(format!(
+                    "RP_ROOM_SLOT_OUT_OF_RANGE: requested slot {pref} exceeds RP room slot cap ({max_allowed_slot})."
+                )));
+            }
+            room.slots
+                .iter_mut()
+                .find(|s| s.slot_index == pref && s.open && s.occupant_account_id.is_none())
+                .ok_or_else(|| {
+                    ServerError::Conflict(format!("Requested RP room slot {pref} is unavailable."))
+                })?
+        } else {
+            room.slots
+                .iter_mut()
+                .find(|s| {
+                    s.slot_index < max_allowed_slot && s.open && s.occupant_account_id.is_none()
+                })
+                .ok_or_else(|| ServerError::Conflict("RP room has no open slots.".to_string()))?
+        };
         slot.occupant_account_id = Some(principal.account_id.clone());
         slot.occupant_nickname = Some(nickname.to_string());
         slot.occupant_hero_id = Some(hero_id.to_string());
-        slot.ready = false;
+        slot.ready = is_ai_harness;
+        slot.is_ai_harness = is_ai_harness;
+        slot.model_id = model_id;
+        let occupied_slot = slot.slot_index;
         let saved = self.ledger.upsert_sparring_room(room)?;
         self.stream_hub.publish(
             &format!("sparring:{}", saved.room_id),
             "sparring.member_joined",
-            json!({ "room_id": saved.room_id, "nickname": nickname }),
+            json!({
+                "room_id": saved.room_id,
+                "nickname": nickname,
+                "slot_index": occupied_slot,
+                "is_ai_harness": is_ai_harness
+            }),
         );
+        Ok(saved)
+    }
+
+    pub fn leave_sparring_room(
+        &self,
+        principal: &Principal,
+        room_id: &str,
+    ) -> Result<SparringRoomRecord, ServerError> {
+        let _guard = self.locks.lock_key(room_id);
+        let mut room = self
+            .ledger
+            .get_sparring_room(room_id)
+            .ok_or_else(|| ServerError::NotFound("Sparring room not found.".to_string()))?;
+        let mut vacated_slot = None;
+        for slot in &mut room.slots {
+            if slot.occupant_account_id.as_deref() == Some(&principal.account_id) {
+                vacated_slot = Some(slot.slot_index);
+                slot.occupant_account_id = None;
+                slot.occupant_nickname = None;
+                slot.occupant_hero_id = None;
+                slot.ready = false;
+                slot.is_ai_harness = false;
+                slot.model_id = None;
+            }
+        }
+        let saved = self.ledger.upsert_sparring_room(room)?;
+        if let Some(slot_idx) = vacated_slot {
+            self.stream_hub.publish(
+                &format!("sparring:{}", saved.room_id),
+                "sparring.member_left",
+                json!({ "room_id": saved.room_id, "slot_index": slot_idx }),
+            );
+        }
         Ok(saved)
     }
 

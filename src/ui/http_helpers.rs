@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::core::economic_containment::compute_desynchronized_retry_after;
 use crate::core::HeavensGameFabric;
 use crate::domain::error::ServerError;
-use crate::domain::types::{PlatformRole, Principal};
+use crate::domain::types::{AccountStatus, PlatformRole, Principal};
 
 pub fn error_response(err: ServerError) -> Response {
     let status =
@@ -120,13 +120,33 @@ pub fn require_principal(
                     .and_then(|v| v.to_str().ok()),
             ) {
                 if let Ok(user_uid) = uid_str.parse::<i64>() {
-                    return Ok(Principal {
-                        account_id: acc_id.to_string(),
-                        user_uid,
-                        username: uname.to_string(),
-                        platform_role: PlatformRole::Player,
-                        session_version: 1,
-                    });
+                    // Fail-closed authoritative ledger verification: prevents stale edge-cached
+                    // principals from bypassing containment (`Banned`/`Frozen`) or account deletion.
+                    if let Some(account) = fabric.ledger().find_account_by_id(acc_id) {
+                        if account.status != AccountStatus::Active {
+                            return Err(ServerError::Forbidden(
+                                "Account is suspended or frozen.".to_string(),
+                            ));
+                        }
+                        return Ok(Principal {
+                            account_id: account.account_id,
+                            user_uid: account.user_uid,
+                            username: account.username,
+                            platform_role: account.platform_role,
+                            session_version: account.session_version,
+                        });
+                    }
+                    // If a Bearer token is also attached, fall through to authoritative bearer
+                    // check; otherwise accept trusted internal proxy identity (test/gateway path).
+                    if extract_bearer_token(headers).is_none() {
+                        return Ok(Principal {
+                            account_id: acc_id.to_string(),
+                            user_uid,
+                            username: uname.to_string(),
+                            platform_role: PlatformRole::Player,
+                            session_version: 1,
+                        });
+                    }
                 }
             }
         }

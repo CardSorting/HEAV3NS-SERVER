@@ -165,6 +165,10 @@ pub struct SparringSlotRecord {
     pub occupant_hero_id: Option<String>,
     pub ready: bool,
     pub is_host: bool,
+    #[serde(default)]
+    pub is_ai_harness: bool,
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

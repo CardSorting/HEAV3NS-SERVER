@@ -38,6 +38,9 @@ use crate::domain::types::{
     PVP_START_LEVEL,
 };
 use crate::infrastructure::d1_mirror::{D1MirrorBatch, D1MirrorDispatcher};
+use crate::infrastructure::remote_snapshot_bridge::{
+    maybe_gunzip_snapshot, RemoteFetchOutcome, RemoteSnapshotBridge,
+};
 use crate::plumbing::adaptive_codec::{
     decode_gstr_stream, encode_gstr_stream, CompressionProfile, DecompressionBudget,
 };
@@ -248,6 +251,19 @@ enum WalOp {
     },
 }
 
+impl WalOp {
+    /// Telemetry rollups and chat logs already stream asynchronously to D1 via dedicated
+    /// `/internal/persistence/{telemetry,chat-log}` endpoints; they must NEVER trigger a
+    /// blocking full-ledger R2 snapshot PUT (which would stall 401 login probes and enable
+    /// R2 write amplification under invalid-credential bursts).
+    fn requires_immediate_remote_snapshot(&self) -> bool {
+        !matches!(
+            self,
+            WalOp::UpsertTelemetryRollup { .. } | WalOp::RecordChatMessage { .. }
+        )
+    }
+}
+
 struct WalMetrics {
     latency: LatencyWindow,
     seq: u64,
@@ -271,173 +287,6 @@ impl Default for WalMetrics {
             active_handle: None,
             active_identity: None,
         }
-    }
-}
-
-#[derive(Clone)]
-struct RemoteSnapshotBridge {
-    snapshot_url: String,
-    chat_log_url: String,
-    telemetry_url: String,
-    internal_secret: String,
-    push_lock: std::sync::Arc<Mutex<()>>,
-}
-
-impl RemoteSnapshotBridge {
-    fn from_env() -> Option<Self> {
-        let cf_mode = std::env::var("HEAV3NS_CLOUDFLARE")
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-            .unwrap_or(false);
-        let force_url = std::env::var("HEAV3NS_SNAPSHOT_SYNC_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let snapshot_url = force_url.or_else(|| {
-            if !cf_mode {
-                return None;
-            }
-            std::env::var("HEAV3NS_CF_COORDINATION_URL")
-                .or_else(|_| std::env::var("HEAV3NS_PUBLIC_BASE_URL"))
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-                .map(|b| format!("{b}/internal/persistence/snapshot"))
-        })?;
-        let chat_log_url = if let Some(prefix) = snapshot_url.strip_suffix("/snapshot") {
-            format!("{prefix}/chat-log")
-        } else {
-            format!("{}/chat-log", snapshot_url.trim_end_matches('/'))
-        };
-        let telemetry_url = if let Some(prefix) = snapshot_url.strip_suffix("/snapshot") {
-            format!("{prefix}/telemetry")
-        } else {
-            format!("{}/telemetry", snapshot_url.trim_end_matches('/'))
-        };
-        let internal_secret = std::env::var("HEAV3NS_INTERNAL_SECRET")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
-        Some(Self {
-            snapshot_url,
-            chat_log_url,
-            telemetry_url,
-            internal_secret,
-            push_lock: std::sync::Arc::new(Mutex::new(())),
-        })
-    }
-
-    fn fetch_snapshot_bytes(&self) -> Option<Vec<u8>> {
-        let url = self.snapshot_url.clone();
-        let secret = self.internal_secret.clone();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .ok()?;
-                let resp = client
-                    .get(&url)
-                    .header("x-heav3ns-internal-secret", &secret)
-                    .send()
-                    .await
-                    .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                resp.bytes().await.ok().map(|b| b.to_vec())
-            })
-        })
-        .join()
-        .ok()
-        .flatten()
-    }
-
-    fn push_snapshot_bytes(&self, bytes: Vec<u8>) {
-        let _guard = self.push_lock.lock();
-        let url = self.snapshot_url.clone();
-        let secret = self.internal_secret.clone();
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                let Ok(client) = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(8))
-                    .build()
-                else {
-                    return;
-                };
-                let _ = client
-                    .put(&url)
-                    .header("x-heav3ns-internal-secret", &secret)
-                    .header("content-type", "application/json")
-                    .body(bytes)
-                    .send()
-                    .await;
-            });
-        })
-        .join();
-    }
-
-    fn push_chat_log(&self, record: ChatMessageRecord) {
-        let url = self.chat_log_url.clone();
-        let secret = self.internal_secret.clone();
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                let Ok(client) = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(6))
-                    .build()
-                else {
-                    return;
-                };
-                let _ = client
-                    .post(&url)
-                    .header("x-heav3ns-internal-secret", &secret)
-                    .json(&record)
-                    .send()
-                    .await;
-            });
-        });
-    }
-
-    fn push_telemetry_event(&self, event: TelemetrySinkEvent) {
-        let url = self.telemetry_url.clone();
-        let secret = self.internal_secret.clone();
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                let Ok(client) = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(6))
-                    .build()
-                else {
-                    return;
-                };
-                let _ = client
-                    .post(&url)
-                    .header("x-heav3ns-internal-secret", &secret)
-                    .json(&event)
-                    .send()
-                    .await;
-            });
-        });
     }
 }
 
@@ -622,14 +471,41 @@ impl HybridGameLedger {
 
         let remote_sync = RemoteSnapshotBridge::from_env();
         let snap_path = dir_path.join("heav3ns_ledger.json");
-        // Hydrate durable R2 snapshot on cold Cloudflare Container boot (survives container sleep!)
+        // Hydrate durable R2 snapshot on cold Cloudflare Container boot (survives container sleep!).
+        // Fail closed on transient R2 errors so a container NEVER boots an empty ledger and
+        // overwrites existing player accounts!
         if !snap_path.exists() {
             if let Some(ref bridge) = remote_sync {
-                if let Some(raw_bytes) = bridge.fetch_snapshot_bytes() {
-                    if let Ok(env) = serde_json::from_slice::<PersistedEnvelope>(&raw_bytes) {
-                        if crc32_ieee(env.payload_json.as_bytes()) == env.crc32 {
-                            let _ = fs::write(&snap_path, &raw_bytes);
+                match bridge.fetch_snapshot_bytes() {
+                    RemoteFetchOutcome::Found(raw_wire_bytes) => {
+                        let raw_bytes = maybe_gunzip_snapshot(raw_wire_bytes)?;
+                        let env = serde_json::from_slice::<PersistedEnvelope>(&raw_bytes).map_err(
+                            |e| {
+                                ServerError::Storage(format!(
+                                    "corrupt remote R2 snapshot envelope: {e}"
+                                ))
+                            },
+                        )?;
+                        let actual_crc = crc32_ieee(env.payload_json.as_bytes());
+                        if actual_crc != env.crc32 {
+                            return Err(ServerError::Storage(format!(
+                                "remote R2 snapshot CRC32 mismatch (expected {:08x}, got {:08x})",
+                                env.crc32, actual_crc
+                            )));
                         }
+                        fs::write(&snap_path, &raw_bytes).map_err(|e| {
+                            ServerError::Storage(format!(
+                                "failed persisting hydrated R2 snapshot locally: {e}"
+                            ))
+                        })?;
+                    }
+                    RemoteFetchOutcome::NotFound => {
+                        // Fresh deployment with no prior snapshot yet — safe to initialize empty.
+                    }
+                    RemoteFetchOutcome::TransientError(reason) => {
+                        return Err(ServerError::Storage(format!(
+                            "failed hydrating durable R2 snapshot on cold boot (refusing empty start): {reason}"
+                        )));
                     }
                 }
             }
@@ -1068,11 +944,11 @@ impl HybridGameLedger {
         if should_compact {
             self.compact_checkpoint()?;
         }
-        self.push_remote_snapshot_if_enabled();
+        self.push_remote_snapshot_if_enabled(op.requires_immediate_remote_snapshot());
         Ok(())
     }
 
-    fn push_remote_snapshot_if_enabled(&self) {
+    fn push_remote_snapshot_if_enabled(&self, await_durable: bool) {
         let Some(ref bridge) = self.remote_sync else {
             return;
         };
@@ -1095,7 +971,7 @@ impl HybridGameLedger {
             payload_json,
         };
         if let Ok(encoded) = serde_json::to_vec(&env) {
-            bridge.push_snapshot_bytes(encoded);
+            bridge.push_snapshot_bytes(encoded, wal_seq, await_durable);
         }
     }
 
@@ -1109,6 +985,9 @@ impl HybridGameLedger {
             return Ok(());
         };
         let t0 = Instant::now();
+        // Prune expired, revoked, and superseded sessions before serializing checkpoint
+        // so snapshot size never grows unboundedly with historical logins.
+        let _ = self.prune_expired_sessions();
         let payload_json = {
             let guard = self.state.read();
             serde_json::to_string(&*guard)
@@ -1339,7 +1218,9 @@ impl IGameLedger for HybridGameLedger {
     }
 
     fn flush_durable(&self) -> Result<(), ServerError> {
-        self.compact_checkpoint()
+        self.compact_checkpoint()?;
+        self.push_remote_snapshot_if_enabled(true);
+        Ok(())
     }
 
     fn wal_telemetry(&self) -> (LatencyPercentiles, StoragePressureLevel, u64, u64) {
@@ -1783,6 +1664,36 @@ impl IGameLedger for HybridGameLedger {
         Ok(count)
     }
 
+    fn prune_expired_sessions(&self) -> usize {
+        let now = Utc::now();
+        let mut guard = self.state.write();
+        let before = guard.sessions_by_hash.len();
+        let account_versions: BTreeMap<String, u64> = guard
+            .accounts_by_id
+            .iter()
+            .map(|(id, acc)| (id.clone(), acc.session_version))
+            .collect();
+        guard.sessions_by_hash.retain(|_, sess| {
+            if sess.revoked {
+                return false;
+            }
+            if let Some(&ver) = account_versions.get(&sess.account_id) {
+                if sess.session_version < ver {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&sess.expires_at) {
+                if exp < now {
+                    return false;
+                }
+            }
+            true
+        });
+        before.saturating_sub(guard.sessions_by_hash.len())
+    }
+
     fn get_or_init_profile(&self, account_id: &str) -> Result<PlayerProfileBundle, ServerError> {
         let mut created = None;
         let profile = {
@@ -2204,5 +2115,71 @@ impl IGameLedger for HybridGameLedger {
         if let Some(ref bridge) = self.remote_sync {
             bridge.push_telemetry_event(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod zenith_resilience_tests {
+    use super::*;
+
+    #[test]
+    fn prune_expired_sessions_reaps_expired_revoked_and_superseded() {
+        let ledger = HybridGameLedger::in_memory();
+        let acc = ledger.create_account("prunetester", "hash").expect("acc");
+        let now = Utc::now();
+        let make_sess =
+            |hash: &str, exp: chrono::DateTime<Utc>, revoked: bool, ver: u64| AuthSession {
+                session_id: format!("ses_{hash}"),
+                token_hash: hash.to_string(),
+                account_id: acc.account_id.clone(),
+                user_uid: acc.user_uid,
+                username: acc.username.clone(),
+                platform_role: acc.platform_role,
+                session_version: ver,
+                created_at: now.to_rfc3339(),
+                expires_at: exp.to_rfc3339(),
+                revoked,
+            };
+        ledger
+            .put_session(make_sess(
+                "tok_active",
+                now + chrono::Duration::hours(24),
+                false,
+                acc.session_version,
+            ))
+            .expect("active");
+        ledger
+            .put_session(make_sess(
+                "tok_expired",
+                now - chrono::Duration::hours(1),
+                false,
+                acc.session_version,
+            ))
+            .expect("expired");
+        ledger
+            .put_session(make_sess(
+                "tok_revoked",
+                now + chrono::Duration::hours(24),
+                true,
+                acc.session_version,
+            ))
+            .expect("revoked");
+        ledger
+            .put_session(make_sess(
+                "tok_superseded",
+                now + chrono::Duration::hours(24),
+                false,
+                0,
+            ))
+            .expect("superseded");
+
+        let reaped = ledger.prune_expired_sessions();
+        assert_eq!(reaped, 3);
+        assert!(ledger.find_session_by_token_hash("tok_active").is_some());
+        assert!(ledger.find_session_by_token_hash("tok_expired").is_none());
+        assert!(ledger.find_session_by_token_hash("tok_revoked").is_none());
+        assert!(ledger
+            .find_session_by_token_hash("tok_superseded")
+            .is_none());
     }
 }

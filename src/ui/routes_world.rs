@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -33,8 +34,8 @@ use crate::core::world_instance::{
 };
 use crate::core::HeavensGameFabric;
 use crate::domain::observability::GameSessionStatus;
-use crate::domain::types::VillagePresenceEntry;
-use crate::ui::http_helpers::json_ok;
+use crate::domain::types::{Principal, VillagePresenceEntry};
+use crate::ui::http_helpers::{json_ok, require_principal};
 
 const OUTBOUND_QUEUE_CAP: usize = 64;
 const MAX_BACKPRESSURE_STRIKES: u32 = 16;
@@ -43,8 +44,15 @@ const MOVE_LIMIT_PER_SEC: u32 = 25;
 const CHAT_LIMIT_PER_3SEC: u32 = 5;
 const SYNC_REQ_LIMIT_PER_5SEC: u32 = 2;
 const HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const SERVER_PING_IDLE_THRESHOLD: Duration = Duration::from_secs(20);
-const ZOMBIE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const SERVER_PING_IDLE_THRESHOLD: Duration = Duration::from_secs(25);
+const ZOMBIE_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn deserialize_nullable_field<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct WorldWsQuery {
@@ -93,8 +101,10 @@ enum ClientWorldMessage {
         level: Option<u32>,
         guild_name: Option<String>,
         guild_emblem: Option<String>,
-        mount_id: Option<String>,
-        pet_id: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_nullable_field")]
+        mount_id: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_nullable_field")]
+        pet_id: Option<Option<String>>,
     },
     ZoneTransfer {
         target_world_slug: String,
@@ -166,6 +176,7 @@ pub async fn list_world_instances(
 
 pub async fn world_instance_ws(
     State(fabric): State<HeavensGameFabric>,
+    headers: HeaderMap,
     Path(world_slug): Path<String>,
     Query(q): Query<WorldWsQuery>,
     ws: WebSocketUpgrade,
@@ -177,6 +188,7 @@ pub async fn world_instance_ws(
         .as_deref()
         .map(sanitize_realm_id)
         .unwrap_or_else(|| DEFAULT_REALM_ID.to_string());
+    let edge_principal = require_principal(&fabric, &headers).ok();
     ws.on_upgrade(move |socket| {
         handle_world_socket(
             socket,
@@ -184,6 +196,7 @@ pub async fn world_instance_ws(
             initial_realm,
             clean_slug,
             q.token,
+            edge_principal,
             q.channel,
             q.resume_from_seq,
         )
@@ -288,12 +301,14 @@ fn format_sequenced_event_for_peer(
     Some(val)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_world_socket(
     socket: WebSocket,
     fabric: HeavensGameFabric,
     initial_realm: String,
     initial_world: String,
     query_token: Option<String>,
+    edge_principal: Option<Principal>,
     query_channel: Option<String>,
     query_resume_seq: Option<u64>,
 ) {
@@ -354,10 +369,11 @@ async fn handle_world_socket(
         }
     };
 
-    // Optional instant auth if token provided in query string
+    // Optional instant auth if token provided in query string or verified at Cloudflare Edge
     let initial_principal = query_token
         .as_deref()
-        .and_then(|t| fabric.authenticate_bearer(t).ok());
+        .and_then(|t| fabric.authenticate_bearer(t).ok())
+        .or(edge_principal);
     if let Some(ref p) = initial_principal {
         fabric.session_bridge().bind_knc_identity(
             &tunnel_id,

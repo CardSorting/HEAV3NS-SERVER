@@ -90,8 +90,16 @@ pub fn build_router(fabric: HeavensGameFabric) -> Router {
             get(routes_social::list_sparring_rooms).post(routes_social::create_sparring_room),
         )
         .route(
+            "/v1/sparring/rooms/:room_id",
+            get(routes_social::get_sparring_room),
+        )
+        .route(
             "/v1/sparring/rooms/:room_id/join",
             post(routes_social::join_sparring_room),
+        )
+        .route(
+            "/v1/sparring/rooms/:room_id/leave",
+            post(routes_social::leave_sparring_room),
         )
         .route(
             "/v1/sparring/rooms/:room_id/chronicle",

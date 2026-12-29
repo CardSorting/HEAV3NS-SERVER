@@ -93,6 +93,9 @@ pub trait IGameLedger: Send + Sync {
     fn find_session_by_token_hash(&self, token_hash: &str) -> Option<AuthSession>;
     fn revoke_session(&self, token_hash: &str) -> Result<(), ServerError>;
     fn revoke_all_sessions_for_account(&self, account_id: &str) -> Result<u64, ServerError>;
+    fn prune_expired_sessions(&self) -> usize {
+        0
+    }
 
     fn get_or_init_profile(&self, account_id: &str) -> Result<PlayerProfileBundle, ServerError>;
     fn save_profile(

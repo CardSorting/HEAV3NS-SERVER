@@ -816,6 +816,421 @@ test("GameStreamHubDO, GameCoordinationDO, SingleFlightDO & Worker edge parity",
       .first();
     assert.ok(metricRow);
     assert.equal(metricRow.iap_revenue_cents, 1998);
+
+    // 9. Heav3nsContainer WebSocket Bridge, http://container Forwarding & Inactivity Timeout Keepalive
+    const { Heav3nsContainer, bridgeContainerWebSocket } = workerMod;
+    const prevWebSocketPair = globalThis.WebSocketPair;
+    const prevResponse = globalThis.Response;
+    const makeMockSocket = () => {
+      const listeners = new Map();
+      const sent = [];
+      const closed = [];
+      return {
+        binaryType: "",
+        accepted: false,
+        sent,
+        closed,
+        accept() {
+          this.accepted = true;
+        },
+        addEventListener(type, fn) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        emit(type, ev) {
+          for (const fn of listeners.get(type) ?? []) fn(ev);
+        },
+        send(data) {
+          sent.push(data);
+        },
+        close(code, reason) {
+          closed.push({ code, reason });
+        },
+      };
+    };
+    const pairedSockets = [];
+    globalThis.WebSocketPair = class {
+      constructor() {
+        const client = makeMockSocket();
+        const server = makeMockSocket();
+        this[0] = client;
+        this[1] = server;
+        pairedSockets.push({ client, server });
+      }
+    };
+    // Cloudflare workerd allows status 101 + webSocket on Response; polyfill for Node undici tests
+    globalThis.Response = class extends prevResponse {
+      constructor(body, init) {
+        if (init && init.status === 101 && init.webSocket) {
+          super(null, { status: 200, headers: init.headers });
+          Object.defineProperty(this, "status", { value: 101 });
+          Object.defineProperty(this, "webSocket", { value: init.webSocket });
+        } else {
+          super(body, init);
+        }
+      }
+    };
+    try {
+      let capturedPortUrl = "";
+      let capturedHostHeader = "unset";
+      let inactivityTimeoutMs = 0;
+      const upstreamWs = makeMockSocket();
+      const containerObj = {
+        running: false,
+        async start() {
+          this.running = true;
+        },
+        async setInactivityTimeout(ms) {
+          inactivityTimeoutMs = Number(ms);
+        },
+        getTcpPort() {
+          return {
+            async fetch(req) {
+              const r = typeof req === "string" ? new Request(req) : req;
+              if (new URL(r.url).pathname === "/healthz") {
+                return prevResponse.json({ ok: true });
+              }
+              capturedPortUrl = r.url;
+              capturedHostHeader = r.headers.get("host");
+              const res = new prevResponse(null, {
+                status: 200,
+                headers: { "sec-websocket-protocol": "heav3ns.v1" },
+              });
+              Object.defineProperty(res, "webSocket", { value: upstreamWs });
+              return res;
+            },
+          };
+        },
+      };
+      const containerDo = new Heav3nsContainer({ container: containerObj }, env);
+      const wsRes = await containerDo.fetch(
+        new Request("https://play.onjoysword.top/v1/world/ws/ruben_village?realm_id=elrios-main", {
+          method: "GET",
+          headers: {
+            host: "play.onjoysword.top",
+            upgrade: "websocket",
+            connection: "Upgrade",
+          },
+        })
+      );
+      assert.equal(wsRes.status, 101);
+      assert.equal(wsRes.webSocket, pairedSockets[0].client);
+      assert.equal(capturedPortUrl, "http://container/v1/world/ws/ruben_village?realm_id=elrios-main");
+      assert.equal(capturedHostHeader, null, "external Host header must be stripped when forwarding to http://container");
+      assert.ok(inactivityTimeoutMs >= 600_000, "container inactivity timeout must be armed on start");
+      assert.equal(wsRes.headers.get("sec-websocket-protocol"), "heav3ns.v1");
+      assert.equal(upstreamWs.accepted, true, "upstream container WS must be accepted by DO bridge");
+      assert.equal(pairedSockets.length, 1);
+      assert.equal(pairedSockets[0].server.accepted, true, "server side of WebSocketPair must be accepted");
+
+      // Bidirectional relay & abnormal/reserved close code translation (1006/1004/1015 -> 1000, idempotent)
+      pairedSockets[0].server.emit("message", { data: '{"type":"hello"}' });
+      assert.deepEqual(upstreamWs.sent, ['{"type":"hello"}']);
+      upstreamWs.emit("message", { data: '{"type":"world_snapshot"}' });
+      assert.deepEqual(pairedSockets[0].server.sent, ['{"type":"world_snapshot"}']);
+      pairedSockets[0].server.emit("close", { code: 1006, reason: "net_drop" });
+      pairedSockets[0].server.emit("close", { code: 1015, reason: "duplicate_ignored" });
+      assert.deepEqual(upstreamWs.closed, [{ code: 1000, reason: "net_drop" }]);
+
+      // Reserved code 1004 / 1015 normalization on a second bridged pair
+      const upstreamWs2 = makeMockSocket();
+      const rawWsResp2 = new prevResponse(null, { status: 200 });
+      Object.defineProperty(rawWsResp2, "webSocket", { value: upstreamWs2 });
+      bridgeContainerWebSocket(rawWsResp2);
+      pairedSockets[1].server.emit("close", { code: 1015, reason: "tls_err" });
+      assert.deepEqual(upstreamWs2.closed, [{ code: 1000, reason: "tls_err" }]);
+
+      // bridgeContainerWebSocket is a safe pass-through for non-WS HTTP responses
+      const plainResp = new prevResponse("ok", { status: 200 });
+      assert.equal(bridgeContainerWebSocket(plainResp), plainResp);
+
+      // Worker preserves WebSocket Upgrade header, strips spoofed internal headers, and retries once if first fetch throws
+      let workerForwardedWs = null;
+      let wsFetchAttempts = 0;
+      const wsEnv = {
+        ...env,
+        HEAV3NS_CONTAINER: {
+          idFromName: (n) => n,
+          get: () => ({
+            async fetch(req) {
+              wsFetchAttempts += 1;
+              if (wsFetchAttempts === 1) {
+                throw new Error("container_evicted_mid_upgrade");
+              }
+              workerForwardedWs = req;
+              return prevResponse.json({ ok: true });
+            },
+          }),
+        },
+      };
+      const workerWsResp = await worker.fetch(
+        new Request("https://play.onjoysword.top/v1/world/ws/ruben_village?realm_id=elrios-main", {
+          headers: {
+            upgrade: "websocket",
+            "x-heav3ns-internal-secret": "spoof",
+          },
+        }),
+        wsEnv
+      );
+      assert.equal(workerWsResp.status, 200);
+      assert.equal(wsFetchAttempts, 2, "worker must retry WebSocket upgrade once when first container fetch throws");
+      assert.equal(workerForwardedWs.headers.get("x-heav3ns-container-retry"), "1");
+      assert.equal(workerForwardedWs.headers.get("upgrade"), "websocket");
+      assert.equal(workerForwardedWs.headers.get("x-heav3ns-internal-secret"), null);
+    } finally {
+      globalThis.WebSocketPair = prevWebSocketPair;
+      globalThis.Response = prevResponse;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Zenith Pass — R2 snapshot wal_seq anti-wipe guard, double-prefixed CDN self-heal, login eviction retry, and positive edge session caching", async () => {
+  const { workerMod, tmpDir } = await loadTranspiledWorkerModules();
+  try {
+    const worker = workerMod.default;
+    workerMod.invalidateEdgeAuthCaches();
+
+    const makeR2 = () => {
+      const store = new Map();
+      return {
+        async head(key) {
+          const item = store.get(key);
+          if (!item) return null;
+          return {
+            key,
+            etag: item.etag,
+            size: item.bytes.byteLength,
+            httpMetadata: item.httpMetadata,
+            customMetadata: item.customMetadata,
+          };
+        },
+        async get(key) {
+          const item = store.get(key);
+          if (!item) return null;
+          return {
+            key,
+            etag: item.etag,
+            size: item.bytes.byteLength,
+            httpMetadata: item.httpMetadata,
+            customMetadata: item.customMetadata,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(item.bytes);
+                controller.close();
+              },
+            }),
+          };
+        },
+        async put(key, value, opts) {
+          const bytes =
+            value instanceof ArrayBuffer
+              ? new Uint8Array(value)
+              : typeof value === "string"
+                ? new TextEncoder().encode(value)
+                : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          store.set(key, {
+            bytes,
+            etag: `etag_${bytes.byteLength}`,
+            httpMetadata: opts?.httpMetadata ?? {},
+            customMetadata: opts?.customMetadata ?? {},
+          });
+        },
+        async delete(key) {
+          store.delete(key);
+        },
+      };
+    };
+
+    const artifactsR2 = makeR2();
+    const publicR2 = makeR2();
+    await publicR2.put("cashshop/hq_shop_el_event_upbody23.png", new Uint8Array([137, 80, 78, 71]), {
+      httpMetadata: { contentType: "image/png" },
+    });
+    const kvStore = new Map();
+    const tokenCache = {
+      async get(key, type) {
+        const v = kvStore.get(key);
+        if (v === undefined) return null;
+        return type === "json" ? JSON.parse(v) : v;
+      },
+      async put(key, val) {
+        kvStore.set(key, val);
+      },
+      async delete(key) {
+        kvStore.delete(key);
+      },
+    };
+
+    let loginAttempts = 0;
+    let lastMeInjectedAccount = null;
+    const env = {
+      HEAV3NS_INTERNAL_SECRET: "sec_zenith_test",
+      HEAV3NS_CORS_ORIGINS: "https://play.onjoysword.top",
+      ARTIFACTS: artifactsR2,
+      PUBLIC_ASSETS: publicR2,
+      TOKEN_CACHE: tokenCache,
+      HEAV3NS_CONTAINER: {
+        idFromName: (n) => n,
+        get: () => ({
+          async fetch(req) {
+            const url = new URL(req.url);
+            if (url.pathname === "/v1/auth/login") {
+              loginAttempts += 1;
+              if (loginAttempts === 1) {
+                return Response.json({ ok: false, error: { code: "evicted", message: "waking" } }, { status: 503 });
+              }
+              return Response.json({
+                ok: true,
+                token: "hv_tok_zenith_live",
+                account: { account_id: "acc_zenith", user_uid: 10042, username: "zenith" },
+              });
+            }
+            if (url.pathname === "/v1/auth/me") {
+              lastMeInjectedAccount = req.headers.get("x-heav3ns-account-id");
+              return Response.json({ ok: true, principal: { account_id: "acc_zenith", user_uid: 10042, username: "zenith" } });
+            }
+            return Response.json({ ok: true });
+          },
+        }),
+      },
+    };
+
+    // 1. R2 snapshot wal_seq anti-wipe monotonicity guard
+    const putOk = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/snapshot", {
+        method: "PUT",
+        headers: {
+          "x-heav3ns-internal-secret": "sec_zenith_test",
+          "x-heav3ns-snapshot-wal-seq": "150",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ version: 2, generation: 1, wal_seq: 150, crc32: 0, payload_json: "{}" }),
+      }),
+      env
+    );
+    assert.equal(putOk.status, 200);
+
+    const putRegression = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/snapshot", {
+        method: "PUT",
+        headers: {
+          "x-heav3ns-internal-secret": "sec_zenith_test",
+          "x-heav3ns-snapshot-wal-seq": "1",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ version: 2, generation: 1, wal_seq: 1, crc32: 0, payload_json: "{}" }),
+      }),
+      env
+    );
+    assert.equal(putRegression.status, 409, "lower wal_seq snapshot must be rejected to prevent empty-ledger R2 wipe");
+
+    // 2. Self-heal double-prefixed CDN asset URLs from cached older clients
+    const doublePrefixed = await worker.fetch(
+      new Request(
+        "https://play.onjoysword.top/v1/assets/https://play.onjoysword.top/v1/assets/cashshop/hq_shop_el_event_upbody23.png"
+      ),
+      env
+    );
+    assert.equal(doublePrefixed.status, 200, "double-prefixed CDN URL must self-heal and serve R2 asset");
+    assert.equal(doublePrefixed.headers.get("content-type"), "image/png");
+
+    // 3. POST /v1/auth/login transparently retries once on 503 container eviction AND warms edge token cache
+    const loginResp = await worker.fetch(
+      new Request("https://play.onjoysword.top/v1/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "zenith", password: "password123" }),
+      }),
+      env
+    );
+    assert.equal(loginResp.status, 200);
+    assert.equal(loginAttempts, 2, "POST /v1/auth/login must retry once on 503 container eviction");
+
+    // 4. Subsequent authenticated request hits edge token cache and injects verified x-heav3ns-account-id
+    const meResp = await worker.fetch(
+      new Request("https://play.onjoysword.top/v1/auth/me", {
+        headers: { authorization: "Bearer hv_tok_zenith_live" },
+      }),
+      env
+    );
+    assert.equal(meResp.status, 200);
+    assert.equal(lastMeInjectedAccount, "acc_zenith", "warmed edge session cache must inject verified account_id");
+
+    // 5. Logout evicts edge token cache immediately
+    await worker.fetch(
+      new Request("https://play.onjoysword.top/v1/auth/logout", {
+        method: "POST",
+        headers: { authorization: "Bearer hv_tok_zenith_live" },
+      }),
+      env
+    );
+    lastMeInjectedAccount = null;
+    await worker.fetch(
+      new Request("https://play.onjoysword.top/v1/auth/me", {
+        headers: { authorization: "Bearer hv_tok_zenith_live" },
+      }),
+      env
+    );
+    assert.equal(lastMeInjectedAccount, null, "logout must evict cached edge session token");
+
+    // 6. Edge-accelerated /v1/bootstrap returns immediately and triggers background container prewarm via ctx.waitUntil
+    let prewarmedHealthz = false;
+    const waitUntilPromises = [];
+    const bootEnv = {
+      ...env,
+      HEAV3NS_PUBLIC_ASSET_BASE_URL: "https://play.onjoysword.top/v1/assets",
+      HEAV3NS_CONTAINER: {
+        idFromName: (n) => n,
+        get: () => ({
+          async fetch(req) {
+            if (new URL(req.url).pathname === "/healthz") {
+              prewarmedHealthz = true;
+            }
+            return Response.json({ ok: true });
+          },
+        }),
+      },
+    };
+    const bootResp = await worker.fetch(
+      new Request("https://play.onjoysword.top/v1/bootstrap"),
+      bootEnv,
+      { waitUntil: (p) => waitUntilPromises.push(p) }
+    );
+    assert.equal(bootResp.status, 200);
+    const bootJson = await bootResp.json();
+    assert.equal(bootJson.ok, true);
+    assert.equal(bootJson.online_mode, true);
+    await Promise.all(waitUntilPromises);
+    assert.equal(prewarmedHealthz, true, "/v1/bootstrap edge fastpath must pre-warm primary container via waitUntil");
+
+    // 7. Gzip-compressed R2 snapshot metadata roundtrip preserves wal_seq & encoding
+    const putGz = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/snapshot", {
+        method: "PUT",
+        headers: {
+          "x-heav3ns-internal-secret": "sec_zenith_test",
+          "x-heav3ns-snapshot-wal-seq": "200",
+          "x-heav3ns-snapshot-encoding": "gzip",
+          "content-type": "application/gzip",
+        },
+        body: new Uint8Array([0x1f, 0x8b, 0x08, 0x00]),
+      }),
+      env
+    );
+    assert.equal(putGz.status, 200);
+    const getGz = await worker.fetch(
+      new Request("https://play.onjoysword.top/internal/persistence/snapshot", {
+        method: "GET",
+        headers: { "x-heav3ns-internal-secret": "sec_zenith_test" },
+      }),
+      env
+    );
+    assert.equal(getGz.status, 200);
+    assert.equal(getGz.headers.get("x-heav3ns-snapshot-encoding"), "gzip");
+    assert.equal(getGz.headers.get("x-heav3ns-snapshot-wal-seq"), "200");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -713,6 +713,31 @@ impl WorldInstanceHub {
                 None => WorldReplayOutcome::NoneRequested,
             };
             room.players.insert(avatar.peer_id.clone(), avatar.clone());
+            // Seed bidirectional AOI hysteresis sets against existing in-range & same-guild peers
+            // so initial town visibility matches `world_snapshot` without missing the first move delta.
+            let mut joined_visible = HashSet::new();
+            let mut in_range_peers = Vec::new();
+            for (other_id, other_av) in &room.players {
+                if other_id == &avatar.peer_id {
+                    continue;
+                }
+                let same_guild = avatar
+                    .guild_name
+                    .as_deref()
+                    .is_some_and(|g| other_av.guild_name.as_deref() == Some(g));
+                if same_guild || within_aoi(avatar.pos, other_av.pos, DEFAULT_AOI_ENTER_CM) {
+                    joined_visible.insert(other_id.clone());
+                    in_range_peers.push(other_id.clone());
+                }
+            }
+            room.aoi_visible_peers
+                .insert(avatar.peer_id.clone(), joined_visible);
+            for other_id in in_range_peers {
+                room.aoi_visible_peers
+                    .entry(other_id)
+                    .or_default()
+                    .insert(avatar.peer_id.clone());
+            }
             let snapshot: Vec<WorldAvatarState> = room.players.values().cloned().collect();
             let online_count = snapshot.len();
             let rx = room.tx.subscribe();
@@ -780,6 +805,32 @@ impl WorldInstanceHub {
             self.counters
                 .raw_moves_coalesced
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        // When `peer_id` walks into AOI of previously out-of-range stationary peers, also mark those
+        // stationary peers dirty once so `peer_id` receives their authoritative position immediately.
+        let newly_entered_peers: Vec<CompactMoveDelta> = {
+            let vis = r.aoi_visible_peers.get(peer_id);
+            r.players
+                .iter()
+                .filter(|(other_id, other_av)| {
+                    *other_id != peer_id
+                        && !r.dirty_moves.contains_key(*other_id)
+                        && !vis.is_some_and(|s| s.contains(*other_id))
+                        && within_aoi(clean_pos, other_av.pos, DEFAULT_AOI_ENTER_CM)
+                })
+                .map(|(_, other_av)| CompactMoveDelta {
+                    peer_id: other_av.peer_id.clone(),
+                    pos: other_av.pos,
+                    vel: other_av.vel,
+                    is_right: other_av.is_right,
+                    anim_state: other_av.anim_state.clone(),
+                    pose_id: other_av.pose_id.clone(),
+                    updated_at_ms: other_av.updated_at_ms,
+                })
+                .collect()
+        };
+        for d in newly_entered_peers {
+            r.dirty_moves.insert(d.peer_id.clone(), d);
         }
         Some(out)
     }
@@ -902,8 +953,8 @@ impl WorldInstanceHub {
         level: Option<u32>,
         guild_name: Option<String>,
         guild_emblem: Option<String>,
-        mount_id: Option<String>,
-        pet_id: Option<String>,
+        mount_id: Option<Option<String>>,
+        pet_id: Option<Option<String>>,
     ) -> Option<WorldAvatarState> {
         let mut r = room.write();
         let avatar = r.players.get_mut(peer_id)?;
@@ -925,8 +976,12 @@ impl WorldInstanceHub {
         if guild_emblem.is_some() {
             avatar.guild_emblem = guild_emblem;
         }
-        avatar.mount_id = mount_id;
-        avatar.pet_id = pet_id;
+        if let Some(mid) = mount_id {
+            avatar.mount_id = mid;
+        }
+        if let Some(pid) = pet_id {
+            avatar.pet_id = pid;
+        }
         avatar.updated_at_ms = Utc::now().timestamp_millis();
         let out = avatar.clone();
         r.emit(

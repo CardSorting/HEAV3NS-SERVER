@@ -747,3 +747,140 @@ async fn adversarial_quotas_oversized_frame_supersede_velocity_clamp_aoi_and_zer
 
     server.abort();
 }
+
+#[tokio::test]
+async fn town_wide_visibility_stationary_aoi_entry_and_partial_appearance_preserve_companions() {
+    let fabric = build_in_memory_fabric();
+    let app = build_router(fabric.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("ws://{addr}/v1/world/ws/ruben_village");
+    let (mut ws_west, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (mut ws_east, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (mut ws_far, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+    // 1. Friends on opposite ends of Ruben Village (x=500 vs x=5500 -> 5000cm apart) MUST see each other!
+    ws_west
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "realm_id": "elrios-main",
+                "nickname": "WestFriend",
+                "hero_id": "elsword",
+                "mount_id": "mount_kousika",
+                "pet_id": "pet_miho",
+                "pos": [500.0, 68.0, 0.0]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let snap_west = recv_json(&mut ws_west).await;
+    let peer_west = snap_west["self_peer_id"].as_str().unwrap().to_string();
+
+    ws_east
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "realm_id": "elrios-main",
+                "nickname": "EastFriend",
+                "hero_id": "rena",
+                "pos": [5500.0, 68.0, 0.0]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json(&mut ws_east).await;
+    let _ = recv_until_type(&mut ws_west, "player_join").await;
+
+    // Far stationary friend at x=7500 (7000cm from WestFriend -> initially outside AOI)
+    ws_far
+        .send(WsMsg::Text(
+            json!({
+                "type": "hello",
+                "realm_id": "elrios-main",
+                "nickname": "FarStationary",
+                "hero_id": "ara",
+                "pos": [7500.0, 68.0, 0.0]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let snap_far = recv_json(&mut ws_far).await;
+    let peer_far = snap_far["self_peer_id"].as_str().unwrap().to_string();
+    let _ = recv_until_type(&mut ws_west, "player_join").await;
+    let _ = recv_until_type(&mut ws_east, "player_join").await;
+
+    // WestFriend moves slightly -> EastFriend (5000cm away across Ruben Village!) receives delta immediately!
+    ws_west
+        .send(WsMsg::Text(
+            json!({
+                "type": "move",
+                "pos": [540.0, 68.0, 0.0],
+                "vel": [180.0, 0.0, 0.0],
+                "is_right": true,
+                "anim_state": "run"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let east_batch = recv_until_type(&mut ws_east, "world_delta_batch").await;
+    assert!(
+        east_batch["deltas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["peer_id"] == peer_west),
+        "Friends across Ruben Village (5000cm) must receive each other's movement deltas"
+    );
+
+    // 2. WestFriend walks into AOI of stationary FarStationary (x=3000 -> 4500cm <= 5200cm):
+    //    WestFriend immediately receives FarStationary's position delta without FarStationary moving!
+    ws_west
+        .send(WsMsg::Text(
+            json!({
+                "type": "move",
+                "pos": [3000.0, 68.0, 0.0],
+                "vel": [260.0, 0.0, 0.0],
+                "is_right": true,
+                "anim_state": "run"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let west_batch = recv_until_type(&mut ws_west, "world_delta_batch").await;
+    assert!(
+        west_batch["deltas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["peer_id"] == peer_far),
+        "Entering AOI of a stationary friend must materialize their current delta immediately"
+    );
+
+    // 3. Partial Appearance update (nickname only) MUST preserve existing mount_id & pet_id!
+    ws_west
+        .send(WsMsg::Text(
+            json!({
+                "type": "appearance",
+                "nickname": "WestRenamed"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let app_ev = recv_until_type(&mut ws_east, "player_appearance").await;
+    assert_eq!(app_ev["avatar"]["nickname"], "WestRenamed");
+    assert_eq!(app_ev["avatar"]["mount_id"], "mount_kousika");
+    assert_eq!(app_ev["avatar"]["pet_id"], "pet_miho");
+
+    server.abort();
+}

@@ -26,6 +26,7 @@ pub struct RuntimeSweepReport {
     pub stream_zombies_reaped: usize,
     pub rate_limits_reaped: usize,
     pub work_receipts_reaped: usize,
+    pub expired_sessions_reaped: usize,
     pub job_queue_report: QueueIntegrityReport,
     pub io_guard_tripped: Option<String>,
 }
@@ -93,6 +94,7 @@ impl RuntimeSweeper {
         let stream_zombies_reaped = fabric.stream_hub().sweep_zombies();
         let rate_limits_reaped = fabric.coordination().sweep_expired_rate_limits();
         let work_receipts_reaped = fabric.workload().coordinator().sweep_expired_receipts();
+        let expired_sessions_reaped = fabric.ledger().prune_expired_sessions();
         let job_queue_report = fabric.job_queue().audit_and_heal();
 
         self.last_sweep_ms.store(now_ms, Ordering::Release);
@@ -110,6 +112,7 @@ impl RuntimeSweeper {
             stream_zombies_reaped,
             rate_limits_reaped,
             work_receipts_reaped,
+            expired_sessions_reaped,
             job_queue_report,
             io_guard_tripped: guard.tripped_reason().map(str::to_string),
         };
